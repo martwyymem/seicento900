@@ -401,7 +401,7 @@ const STAGES := [
 		"adaptive": false, ## authored for the Hypercar: big wins earlier in the campaign do not tighten it
 		"note": "Seicento Fest at the KS Górnik stadium: the Goliath's grid",
 		"desc": "The homecoming, and Pan Zbyszek's dream come true. One lap, 27 km, the whole of Brzeszcze closed for the night: the town, the S1 flat out, the villages and the Bór ponds, and back down the east side. Twelve Hypercar Seicentos in AF Corse yellow, and you on pole with eleven Legends behind you for 27 km.",
-		"tip": "The S1 is where races are won: 340 km/h, then the hardest stop of the lap into the junction. Save the tyres in town."
+		"tip": "The S1 is where races are won: 340 km/h, then the hardest stop of the lap into the junction. Keep it tidy through the town chicanes and use the 400–500 m boards for the S1 stop."
 	}
 ]
 

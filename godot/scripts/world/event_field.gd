@@ -143,6 +143,9 @@ func _init(path: PackedVector2Array, car_key: String, count: int, seed_value: in
 		b.mistake_p = et.start_s + rng.randf() * length if rng.randf() < b.mistake_rate * maxf(length / 3000.0, 1.0) else null
 		rivals.append({"s": b.s - et.start_s, "lat": b.d, "v": 0.0, "out": false, "gone": false, "done": false, "t_done": -1.0,
 			"name": b.name, "number": b.number})
+	# Race.build_field() used the drag grid because finish_distance was already set.
+	# EventField has since put every car on the route, so finish distance is from route s.
+	race._start_run.clear()
 	me.fuel = 30.0
 	me.tyre = {"c": "M", "wear": 1.0, "temp": 1.0}
 

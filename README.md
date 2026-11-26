@@ -31,14 +31,15 @@ detail under **Options**.
 
 - **Campaign:** free-roam open-world Brzeszcze (plus Jawiszowice, Wola, Rajsko, east Góra and the S1 corridor),
   with mine headframes, 13 underpasses, level crossings, an EN57 train, cycling traffic lights, an aerial
-  satnav map, 9 speed traps, 27 discoverable landmarks, a 14-stage career with 11 map-only missions (the 7 cars are
+  satnav map, 9 speed traps, 27 discoverable landmarks, a 16-stage career with 11 map-only missions (the 7 cars are
   won there), dynamic Forza-style live events, and 10 fan levels unlocking playful modifiers (including Nitrous and Monster Truck).
+- **Race setup & difficulty:** difficulty and assist profiles, mixed-class rival car ladder, and a Forza-style pre-start setup panel for open-world events.
 - **Modes:** Quick Race (lap or timed endurance against AI), Rally, Time Trial (per-car records and ghosts),
   and customizable Championship with F1-style points and saved standings.
-- **26 tracks (21 circuits & street tracks + 5 rally stages):** 11 circuits (Nürburgring GP, Nordschleife,
+- **28 tracks (21 circuits & street tracks + 2 sprint tracks + 5 rally stages):** 11 circuits (Nürburgring GP, Nordschleife,
   Monaco, Indianapolis, Le Mans, Monza, Silverstone, Spa-Francorchamps, Suzuka, Zandvoort, Fiat Track), 8
   real-OSM city and street loops (Tokyo C1 + Hamarikyu Spiral, Bielsko-Biała, Kraków, Oświęcim, Wilamowice,
-  Brzeszcze Kopalnia, Pszczyna, Bór), The Goliath (27 km) and S1 Sprint (9.6 km), plus 5 Brzeszcze-area
+  Brzeszcze Kopalnia, Pszczyna, Bór), The Goliath (27 km), S1 Sprint (9.6 km), Wola Sprint and Góra Sprint, plus 5 Brzeszcze-area
   point-to-point rally stages (Mały Bór, Kolonia Stawowa, Babudy–Góra, Rajsko–Wilczkowice, Lipowiec–Kobylec).
 - **9 playable cars:** Stock Seicento 900, Hypercar Seicento (AF Corse #83, AWD), and 7 mission-reward cars
   (VW Golf IV, Dacia Logan, Volvo V50 2.4i, Hyundai i20, Dacia Sandero, Ford Focus Mk3.5, Opel Zafira B) with
@@ -47,9 +48,11 @@ detail under **Options**.
   flags and a safety car, slipstreaming, AI drivers that learn how you drive, per-car racing-line braking zones,
   and a drift overhaul (billowing tyre smoke, darker skid trails, camera swing/roll, drift score/chain panel and
   player drift assist).
+- **Open-world racing:** EventTrack/EventField race-sim AI, dynamic racing-line chevrons, campaign Away Races gate and cutscene, visible seated drivers, start gantries and event crowds.
 - **Visuals & conditions:** day and night, dynamic weather (dry, wet, snow, hail, fog, variable) in races and
   free roam, 6 retro post-process styles, a Gran Turismo-style rear-view mirror, and Camera & Screen Effects
   (bloom, lens flare, speed FOV, radial speed blur).
+- **Campaign rules (0.5.9):** arcade-style campaign progression, Hypercar handling and co-driver calls; save/cache hardening shipped in 0.5.8.
 - **Damage & festival (0.5.5):** hinged and detachable body panels (bonnet, doors, bumpers,
   boot/tailgate), bending and detaching wheels, spider-web windscreen cracks and shattering side/rear glass,
   per-lamp breakage, localised crush deformation and scraped bare metal; plus Brzeszcze dressed as a sports
@@ -58,19 +61,17 @@ detail under **Options**.
 
 ## What's being worked on
 
-Last updated 2026-11-23, at version 0.5.6. The full task list is in [`TASKS.md`](TASKS.md); the port status is in
+Last updated 2026-11-26, at version 0.6.0. The full task list is in [`TASKS.md`](TASKS.md); the port status is in
 [`godot/README.md`](godot/README.md).
 
-**Next release**
+**Next release (`0.6.1` polish & hardening)**
 
-- Security: hardening the loading of cache and settings files from the save folder, with tests.
-- A difficulty ladder for rivals, driving-assist presets and accessibility options (damage, tyre wear and fuel
-  switches).
-- Smaller downloads and a release check that runs the tests before every build.
+- Security: closing the remaining `user://assets` `ResourceLoader` path in `WorldAssets` and adding integrity/type validation to `TownMap` snapshots.
+- Open-world event polish: `EventField` finish-line accuracy, starting-grid & rival visual/hitbox alignment, sprint beacon cards, and release-gate/test-runner hygiene.
 
 **Playtest and feel tuning (by hand)**
 
-- Physical gamepad feel, the 14-stage campaign and its balance, weather- and time-gated live events, and
+- Physical gamepad feel, the 16-stage campaign and its balance, weather- and time-gated live events, and
   damage/festival visual polish.
 
 ## Controls

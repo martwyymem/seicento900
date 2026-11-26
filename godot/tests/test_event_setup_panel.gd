@@ -144,6 +144,12 @@ func _test_headers_and_layout(profile_path: String) -> void:
 	p.cancel()
 	await tree.process_frame
 
+	# EventField map missions (sprint, knockout, offroad) also report Pole (grid_slot == 1) matching EventField
+	for mid in ["sprint_s1", "knockout_bor", "offroad_kolonia"]:
+		var md := EventSetupPanel.describe_mission(Missions.index_of(mid), "i20")
+		check(String(md.get("grid", "")) == "Pole" and int(md.get("grid_slot", 0)) == 1,
+			"EventField mission %s did not report Pole (grid='%s' slot=%d)" % [mid, md.get("grid", ""), int(md.get("grid_slot", 0))])
+
 	# 5. Live event (sprint) + multi-aspect layout checks on hub, settings (collapsed/expanded), and grid
 	var fake_live := {
 		"id": "live_99", "kind": "race", "mkind": "sprint", "title": "ul. Dworcowa ▸ ul. Bór",
@@ -156,7 +162,35 @@ func _test_headers_and_layout(profile_path: String) -> void:
 	check(p.title_label.text == "ul. Dworcowa ▸ ul. Bór", "live event title: '%s'" % p.title_label.text)
 	check(p.meta_label.text.contains("2.8 km") and p.meta_label.text.contains("Wet") and p.meta_label.text.contains("22:15"),
 		"live event meta: '%s'" % p.meta_label.text)
-	check(p.rivals_label.text.contains("6 rivals"), "live event rivals: '%s'" % p.rivals_label.text)
+	check(String(p.info.get("grid", "")) == "Pole" and int(p.info.get("grid_slot", 0)) == 1,
+		"live sprint describe_live did not report Pole / slot 1: grid='%s' slot=%d" % [p.info.get("grid", ""), int(p.info.get("grid_slot", 0))])
+	check(p.rivals_label.text.contains("Grid: Pole") and p.rivals_label.text.contains("6 rivals"),
+		"live event rivals/grid: '%s'" % p.rivals_label.text)
+
+	# Verify Starting Grid rows are ordered by quali descending (matching Race.build_field) with YOU on Pole (P1)
+	p.open_grid()
+	await tree.process_frame
+	var grid_rows := p._grid_rows_box.get_children()
+	check(grid_rows.size() == 7, "live sprint grid row count: %d (want 7)" % grid_rows.size())
+	var rival_qualis: Array[float] = []
+	var rival_names: Array[String] = []
+	for idx in grid_rows.size():
+		var rrow := (grid_rows[idx] as PanelContainer).get_child(0) as HBoxContainer
+		var pos_txt := (rrow.get_child(0) as Label).text
+		var drv_txt := (rrow.get_child(1) as Label).text
+		check(pos_txt == "P%d" % (idx + 1), "grid row %d position label: '%s'" % [idx, pos_txt])
+		if idx == 0:
+			check(drv_txt == "YOU", "live sprint P1 row should be YOU, got '%s'" % drv_txt)
+		else:
+			var d_entry := Drivers.find(drv_txt)
+			check(not d_entry.is_empty(), "unknown driver '%s' in grid row %d" % [drv_txt, idx + 1])
+			rival_names.append(drv_txt)
+			rival_qualis.append(float(d_entry.get("quali", 0.0)))
+	for i in range(1, rival_qualis.size()):
+		check(rival_qualis[i - 1] >= rival_qualis[i] - 1e-6,
+			"grid rows not ordered by quali descending at %d: %s (%s)" % [i, rival_names, rival_qualis])
+	check(rival_names.size() >= 3 and rival_names[0] == "Ayrton Senna" and rival_names[1] == "Michael Schumacher",
+		"quali sort did not place Schumacher (0.5) ahead of Button (-0.3) and Prost (-0.4): %s" % [rival_names])
 
 	for canvas: Vector2 in [Vector2(1600, 900), Vector2(1440, 900), Vector2(1600, 1200), Vector2(2133, 900), Vector2(1231, 692)]:
 		host.size = canvas
@@ -362,6 +396,28 @@ func _test_callbacks_and_buttons(profile_path: String) -> void:
 	p._input(_pad(JOY_BUTTON_B))
 	check(p.page == "hub", "Pad B on grid sub-page did not return to hub")
 	p.cancel()
+	await tree.process_frame
+
+	# Clicking CAR tile on The Goliath (forced_car == "hypercar") stays on hub, shows lock notice, keeps focus & bounds valid
+	var goliath_idx := Campaign.index_of("stage_10")
+	var goliath_info := EventSetupPanel.describe_stage(goliath_idx, "stock")
+	check(String(goliath_info.get("forced_car", "")) == "hypercar", "Goliath forced_car should be hypercar")
+	check(not String(goliath_info.get("tip", "")).contains("Save the tyres"), "Goliath tip still mentions tyre saving: '%s'" % goliath_info.get("tip", ""))
+	garage_hits = [0]
+	p = EventSetupPanel.open_in(host, goliath_info, profile_path)
+	p.garage_requested.connect(func(): garage_hits[0] += 1)
+	await tree.process_frame
+	p.car_button.grab_focus()
+	p._input(_key(KEY_ENTER))
+	await tree.process_frame
+	check(p.page == "hub", "CAR tile on The Goliath jumped to '%s' instead of staying on hub" % p.page)
+	check(garage_hits[0] == 0, "CAR tile on The Goliath emitted garage_requested")
+	check(p._car_sub.text.contains("LOCKED"), "CAR tile on The Goliath did not show lock notice: '%s'" % p._car_sub.text)
+	check(host.get_viewport().gui_get_focus_owner() == p.car_button, "CAR tile on The Goliath lost controller focus")
+	var gol_rect := p.panel.get_global_rect()
+	check(Rect2(Vector2.ZERO, host.size).grow(1.0).encloses(gol_rect) and gol_rect.grow(1.0).encloses(p.car_button.get_global_rect()),
+		"CAR tile lock notice on The Goliath broke panel bounds: %s" % gol_rect)
+	p.cancel()
 
 	host.queue_free()
 	await tree.process_frame
@@ -472,6 +528,12 @@ func _test_open_world_integration() -> void:
 		ow.drive.place(ow.events[s0].pos as Vector2, 0.0)
 		ow.drive.car.vx = 12.0
 		ow._check_events()
+		var st0 := Campaign.get_stage(0)
+		check(ow.hud.card.visible, "stage 0 beacon card did not appear")
+		check(ow.hud.card_body.text.contains(Campaign.length_label(st0)) and not ow.hud.card_body.text.contains("1 laps"),
+			"stage 0 sprint beacon card should show length_label ('%s'), not '1 laps': '%s'" % [Campaign.length_label(st0), ow.hud.card_body.text])
+		check(ow.hud.card_body.text.contains(Campaign.class_line(st0)),
+			"stage 0 beacon card missing Campaign.class_line: '%s'" % ow.hud.card_body.text)
 		ow._input(_key(KEY_ENTER))
 		await tree.process_frame
 		check(ow._setup_open() and asked.is_empty(), "Enter at stage beacon did not open EventSetupPanel")
@@ -510,6 +572,7 @@ func _test_open_world_integration() -> void:
 				li = k
 				break
 		if li >= 0:
+			ow.progress.car_class = CarCatalog.index_of("golf4")
 			ow.drive.place(ow.events[li].pos as Vector2, 0.0)
 			ow._check_events()
 			ow._input(_key(KEY_ENTER))
@@ -518,7 +581,12 @@ func _test_open_world_integration() -> void:
 			ow.event_setup._input(_key(KEY_ENTER))
 			await tree.process_frame
 			check(not ow._setup_open() and ow.live.holding(), "START on live event did not start countdown")
+			check(ow.live.rivals() is EventField and not ow._rival_nodes.is_empty(), "live sprint did not spawn EventField rivals")
+			for rn in ow._rival_nodes:
+				check(String(rn.get("car_key")) == "golf4",
+					"EventField rival visual model '%s' does not match player's driven car 'golf4'" % String(rn.get("car_key")))
 			ow._end_run()
+			ow.progress.car_class = 0
 
 	# 3. Mission beacon: Enter opens EventSetupPanel, START launches mission on map
 	var di := Missions.index_of("drag_quarter")

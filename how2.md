@@ -16,7 +16,7 @@ For more background read [`godot/README.md`](godot/README.md).
 | change a circuit's pit lane, kerbs, run-off, trees | `data/tracks/<key>.tres` (fields in `scripts/data/track_def.gd`)          |
 | change race defaults (laps, weather, opponents…)  | `scripts/data/race_settings.gd`                                          |
 | change default laps / wear per circuit            | `TRACK_DEFAULTS` in `scripts/ui/game.gd`                                 |
-| make the AI easier or harder                      | `DIFFICULTY` in `scripts/sim/race.gd`                                    |
+| make the AI easier or harder                      | `DifficultyProfile` in `scripts/data/difficulty_profile.gd`; event-race pace in `EventField.PACE` (`scripts/world/event_field.gd`); race bot rules in `DIFFICULTY` (`scripts/sim/race.gd`)                                    |
 | rename the bots or change their colours           | `BOTS` in `scripts/sim/race.gd`                                          |
 | change championship rounds or points              | `CHAMPIONSHIP_CALENDAR`, `CHAMPIONSHIP_POINTS` in `scripts/ui/game.gd`   |
 | change pit-stop times                             | `CREWS` in `scripts/sim/strategy.gd`                                     |
@@ -66,6 +66,7 @@ Generated data (don't hand-edit; rebuild with the tools):
   `RaceSettings.real_drivers` off; the game's opponents are `Drivers.ROSTER` (below).
 - `DIFFICULTY` — per-level bot `skill` (share of the limit), `spread` between bots, `mistakes` rate and
   rubber-band strength `band`.
+- Difficulty/assist presets: `scripts/data/difficulty_profile.gd` (`DifficultyProfile`). Map-event field pace: `EventField.PACE` in `scripts/world/event_field.gd`.
 - `ASSIST_PACE` — how fast the full-assist brake lets you take corners.
 - `TOW_MAX`, `wake_strength()`, `tow_drag()` — slipstream.
 - `ERR_RAMP` — how quickly a bot's driving error builds up.

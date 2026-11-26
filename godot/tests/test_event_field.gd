@@ -14,6 +14,9 @@ func run() -> Array:
 	_contact(errors)
 	_no_rubber_band(errors)
 	_arrows(errors)
+	_finish_line(errors)
+	_knockout_order(errors)
+	_post_finish_gone(errors)
 	completed = true
 	return errors
 
@@ -138,4 +141,63 @@ func _arrows(errors: Array[String]) -> void:
 	if ra.shown() != 0:
 		errors.append("the racing line switched off still shows %d chevrons" % ra.shown())
 	ra.free()
+	ef.dispose()
+
+## Every bot in a full grid finishes on the route's finish line, including the back row.
+func _finish_line(errors: Array[String]) -> void:
+	var ef := EventField.new(_line(900.0), "stock", 7, 81)
+	if not ef.race._start_run.is_empty():
+		errors.append("event field retained drag-grid start offsets")
+	var crossed := 0
+	var t := 0.0
+	while t < 90.0 and crossed < ef.count():
+		t += DT
+		ef.step(DT, Vector2(2000.0, 2000.0), 0.0)
+		for k in ef.count():
+			var r: Dictionary = ef.rivals[k]
+			if bool(r.done) and not bool(r.get("_checked", false)):
+				r._checked = true
+				crossed += 1
+				if float(r.s) < ef.length - 0.1 or float(r.s) > ef.length + 5.0:
+					errors.append("bot %d finished at %.1f m for a %.1f m event" % [k, float(r.s), ef.length])
+	if crossed != ef.count():
+		errors.append("finish-line field: only %d/%d bots finished" % [crossed, ef.count()])
+	ef.dispose()
+
+func _knockout_order(errors: Array[String]) -> void:
+	var ef := EventField.new(_line(1800.0), "stock", 3, 82, {"knockout": true, "lap_length": 250.0})
+	var t := 0.0
+	while t < 90.0 and ef.out_order.size() < 2:
+		t += DT
+		ef.step(DT, Vector2(-1000.0, 1000.0), 0.0)
+	if ef.out_order.size() < 2:
+		errors.append("knockout field did not eliminate two cars at sector lines")
+	else:
+		for i in ef.out_order.size():
+			var who := int(ef.out_order[i])
+			if who < 0 or not bool(ef.rivals[who].out) or ef.bots[who].v > 0.01:
+				errors.append("knockout %d was not recorded and stopped" % who)
+		var rows := ef.standings()
+		var out_rows: Array = []
+		for row in rows:
+			if bool(row.get("out", false)):
+				out_rows.append(row)
+		for i in range(ef.out_order.size()):
+			var who := int(ef.out_order[ef.out_order.size() - 1 - i])
+			var row: Dictionary = out_rows[i] if i < out_rows.size() else {}
+			if row.is_empty() or String(row.get("gap", "")) != "OUT" or int(row.number) != int(ef.rivals[who].number):
+				errors.append("knocked-out standings are not latest-out first with OUT gap")
+	ef.dispose()
+
+func _post_finish_gone(errors: Array[String]) -> void:
+	var path := _line(120.0)
+	var ef := EventField.new(path, "stock", 2, 83, {"beyond": PackedVector2Array([Vector2(120.0, 0.0), Vector2(120.5, 0.0)])})
+	var t := 0.0
+	while t < 120.0 and (ef.finished_count() < ef.count() or not bool(ef.rivals[0].gone) or not bool(ef.rivals[1].gone)):
+		t += DT
+		ef.step(DT, Vector2(1000.0, 1000.0), 0.0)
+	for k in ef.count():
+		var r: Dictionary = ef.rivals[k]
+		if not bool(r.done) or not bool(r.gone) or float(r.t_done) < 0.0:
+			errors.append("finished bot %d did not park as gone with its finish time" % k)
 	ef.dispose()

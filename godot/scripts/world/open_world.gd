@@ -1504,9 +1504,11 @@ func _spawn_rivals() -> void:
 	var ev: Dictionary = live.run.get("ev", {})
 	var field_seed := CarCatalog.rival_seed([int(ev.get("mission", -1)), String(ev.get("id", "")), String(ev.get("title", ""))])
 	var avoid := _player_paint()
+	var player_key := CarCatalog.key_at(progress.car_class) if progress != null else String(live.run.get("car", "stock"))
+	var match_player := rv is EventField
 	var seen_models := {}
 	for k in rv.rivals.size():
-		var rival_key := CarCatalog.rival_model(k, field_seed)
+		var rival_key := player_key if match_player else CarCatalog.rival_model(k, field_seed)
 		var occ := int(seen_models.get(rival_key, 0))
 		seen_models[rival_key] = occ + 1
 		var node: Node3D = CAR_SCENE.instantiate()
@@ -1898,8 +1900,9 @@ func _check_events() -> void:
 	var where := String(st.get("note", SPOT_NOTE.get(ev.spot, "")))
 	if ev.has("away"):
 		where = CampaignObjective.upper_first("%s: %s" % [CampaignObjective.AWAY_NOTE, String(CampaignObjective.travel(int(ev.stage)).line)])
-	var body := "%s\n\n%s · %d laps · %s · %d rivals (%s)\nTarget: %s · Trophy: %s\nFan level %d recommended (you are level %d) · up to %s fans on a first clear" % [st.desc, where,
-		int(st.laps), String(st.weather).capitalize(), int(st.opponents), String(st.difficulty).capitalize(), target, st.trophy,
+	var body := "%s\n\n%s · %s · %s · %d rivals (%s)\n%s\nTarget: %s · Trophy: %s\nFan level %d recommended (you are level %d) · up to %s fans on a first clear" % [st.desc, where,
+		Campaign.length_label(st), String(st.weather).capitalize(), int(st.opponents), String(st.difficulty).capitalize(),
+		Campaign.class_line(st), target, st.trophy,
 		FanLevels.stage_level(int(ev.stage)), FanLevels.level(progress.fans),
 		OpenWorldHud._thousands(FanLevels.stage_reward(int(ev.stage), 1, int(st.target_pos), true))]
 	var hint := "ENTER / B  ▸  START STAGE" if ev.open else "LOCKED · clear the stages before it first"

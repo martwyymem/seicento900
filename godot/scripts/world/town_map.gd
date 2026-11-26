@@ -137,6 +137,8 @@ static func load_map(map_key: String, cache_dir := "") -> TownMap:
 
 const CODE_HASH := preload("res://scripts/world/code_hash.gd")
 const SNAPSHOT_VERSION := "1"
+## The first bytes of every map snapshot (anything else at the snapshot path is a cache miss before decoding).
+const SNAPSHOT_MAGIC := "SEICMAP1\n"
 
 ## Where the snapshot of map `map_key` lives: its name carries what it was made from, the bake's MD5, the code that
 ## derives the map's state from it (_from_raw and what that names) and the engine version. "" if the bake is missing.
@@ -179,17 +181,97 @@ func _merge_halves(view: TownMap) -> void:
 		if not _halves.has(ri):
 			_halves[ri] = view._halves[ri]
 
+## Whether v holds no objects, callables, signals or RIDs at any depth.
+static func _plain_data(v: Variant) -> bool:
+	var stack: Array = [v]
+	while not stack.is_empty():
+		var cur: Variant = stack.pop_back()
+		match typeof(cur):
+			TYPE_OBJECT, TYPE_CALLABLE, TYPE_SIGNAL, TYPE_RID:
+				return false
+			TYPE_ARRAY:
+				var a := cur as Array
+				if a.is_typed():
+					var tb := a.get_typed_builtin()
+					if tb == TYPE_OBJECT or tb == TYPE_CALLABLE or tb == TYPE_SIGNAL or tb == TYPE_RID:
+						return false
+					if tb != TYPE_NIL and (tb <= TYPE_NODE_PATH or tb >= TYPE_PACKED_BYTE_ARRAY):
+						continue
+				for e in a:
+					var t := typeof(e)
+					if t <= TYPE_NODE_PATH or t >= TYPE_PACKED_BYTE_ARRAY:
+						continue
+					if t == TYPE_ARRAY or t == TYPE_DICTIONARY:
+						stack.append(e)
+					elif t == TYPE_OBJECT or t == TYPE_CALLABLE or t == TYPE_SIGNAL or t == TYPE_RID:
+						return false
+			TYPE_DICTIONARY:
+				var d := cur as Dictionary
+				for k in d:
+					var kt := typeof(k)
+					if kt > TYPE_NODE_PATH and kt < TYPE_PACKED_BYTE_ARRAY:
+						if kt == TYPE_ARRAY or kt == TYPE_DICTIONARY:
+							stack.append(k)
+						elif kt == TYPE_OBJECT or kt == TYPE_CALLABLE or kt == TYPE_SIGNAL or kt == TYPE_RID:
+							return false
+					var val: Variant = d[k]
+					var vt := typeof(val)
+					if vt > TYPE_NODE_PATH and vt < TYPE_PACKED_BYTE_ARRAY:
+						if vt == TYPE_ARRAY or vt == TYPE_DICTIONARY:
+							stack.append(val)
+						elif vt == TYPE_OBJECT or vt == TYPE_CALLABLE or vt == TYPE_SIGNAL or vt == TYPE_RID:
+							return false
+	return true
+
+static func _matches_member_type(expected: Variant, value: Variant) -> bool:
+	if typeof(value) != typeof(expected):
+		return false
+	if expected is Array:
+		var ea := expected as Array
+		if ea.is_typed():
+			var va := value as Array
+			if not va.is_typed() or va.get_typed_builtin() != ea.get_typed_builtin() \
+					or va.get_typed_class_name() != ea.get_typed_class_name() \
+					or va.get_typed_script() != ea.get_typed_script():
+				return false
+	return true
+
+static func _snapshot_digest(bytes: PackedByteArray) -> PackedByteArray:
+	var ctx := HashingContext.new()
+	ctx.start(HashingContext.HASH_MD5)
+	ctx.update(bytes)
+	return ctx.finish()
+
 ## Fills every member from the snapshot of this bake; false if there is none (or it does not read back).
 func _load_snapshot(map_key: String, dir: String) -> bool:
 	var path := _snapshot_path(map_key, dir)
 	if path == "" or not FileAccess.file_exists(path):
 		return false
-	var state = bytes_to_var(FileAccess.get_file_as_bytes(path))
-	if not state is Dictionary or not (state as Dictionary).has("raw") or (state as Dictionary).get("key", "") != map_key:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
 		return false
-	for n in _snapshot_vars():
-		if (state as Dictionary).has(n):
-			set(n, (state as Dictionary)[n])
+	var magic := SNAPSHOT_MAGIC.to_ascii_buffer()
+	var header_len := magic.size() + 16
+	if f.get_length() <= header_len or f.get_buffer(magic.size()) != magic:
+		f.close()
+		return false
+	var digest := f.get_buffer(16)
+	var payload := f.get_buffer(f.get_length() - header_len)
+	f.close()
+	if _snapshot_digest(payload) != digest:
+		return false
+	var state: Variant = bytes_to_var(payload)
+	if not state is Dictionary or not _plain_data(state):
+		return false
+	var d := state as Dictionary
+	if not d.has("raw") or not d["raw"] is Dictionary or (d["raw"] as Dictionary).is_empty() or d.get("key", "") != map_key:
+		return false
+	var vars := _snapshot_vars()
+	for n in vars:
+		if not d.has(n) or not _matches_member_type(get(n), d[n]):
+			return false
+	for n in vars:
+		set(n, d[n])
 	return true
 
 ## Keeps the loaded map's members (all of them are plain data) for the next run, and drops older snapshots of this map.
@@ -202,14 +284,19 @@ func _save_snapshot(dir: String) -> void:
 	var state := {}
 	for n in _snapshot_vars():
 		state[n] = get(n)
+	if not _plain_data(state):
+		push_error("TownMap snapshot was not stored: state holds non-plain data")
+		return
+	var payload := var_to_bytes(state)
+	var digest := _snapshot_digest(payload)
 	DirAccess.make_dir_recursive_absolute(dir)
 	var tmp := "%s.tmp%d" % [path, OS.get_process_id()]
 	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	if f == null:
 		return
-	f.store_buffer(var_to_bytes(state))
+	var ok := f.store_buffer(SNAPSHOT_MAGIC.to_ascii_buffer()) and f.store_buffer(digest) and f.store_buffer(payload)
 	f.close()
-	if DirAccess.rename_absolute(tmp, path) != OK:
+	if not ok or DirAccess.rename_absolute(tmp, path) != OK:
 		DirAccess.remove_absolute(tmp)
 		return
 	for fname in DirAccess.get_files_at(dir):

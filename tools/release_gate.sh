@@ -82,8 +82,10 @@ fi
 # 1. clean copy of HEAD
 say "copy: HEAD $SHA -> $WORK"
 mkdir -p "$WORK"
-rsync -a --delete "$REPO/godot/" "$WORK/" || fail_now "copy (rsync)"
+rsync -a --delete --exclude='wrc*' "$REPO/godot/" "$WORK/" || fail_now "copy (rsync)"
 (cd "$REPO" && git archive HEAD godot) | tar -x -C "$OUT" || fail_now "copy (git archive)"
+# Stale WRC imports from older worktrees must never enter the release build.
+find "$WORK" -name 'wrc*' -print -quit | grep -q . && fail_now "copy (wrc* files found in gate worktree)"
 # files the working tree has untracked and not ignored are someone's work in progress: drop them
 (cd "$REPO" && git ls-files -o --exclude-standard -- godot) | sed 's|^godot/||' | while IFS= read -r f; do
 	rm -f "$WORK/$f"

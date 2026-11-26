@@ -160,14 +160,13 @@ static func describe_mission(mission_index: int, car_key := "stock") -> Dictiona
 		var tr_def := Track.load_def(tr_key)
 		tr_name = tr_def.display_name if tr_def != null else tr_key.capitalize()
 	var opp := int(m.get("opponents", 0))
-	var grid_raw := String(m.get("grid", "pole"))
 	var grid := "Solo"
 	var slot := 1
 	if kind == "rally":
 		grid = "Standing start (stages)"
 	elif opp > 0:
-		grid = grid_text(grid_raw, opp + 1)
-		slot = grid_slot_index(grid_raw, opp + 1)
+		grid = grid_text("pole", opp + 1)
+		slot = 1
 	var reward_car := String(m.get("reward_car", ""))
 	var advice := ""
 	if reward_car != "" and not Missions.is_cleared(mission_index):
@@ -221,8 +220,8 @@ static func describe_live(ev: Dictionary, live_events: LiveEvents = null, car_ke
 	elif mkind == "rally":
 		grid = "Standing start (stage)"
 	elif opp > 0:
-		grid = "P%d of %d" % [opp + 1, opp + 1]
-		slot = opp + 1
+		grid = grid_text("pole", opp + 1)
+		slot = 1
 	var target := ""
 	if live_events != null:
 		target = live_events.target_text(ev, car_key)
@@ -1206,7 +1205,12 @@ func open_grid(from_tile: Button = null) -> void:
 
 func _on_car_tile_pressed() -> void:
 	if String(info.get("forced_car", "")) != "":
-		open_grid(car_button)
+		if _car_sub != null:
+			_car_sub.text = "CAR LOCKED · Fixed for this stage"
+			_car_sub.add_theme_color_override("font_color", CmrStyle.RED)
+		if car_button != null and is_instance_valid(car_button) and car_button.is_inside_tree():
+			car_button.grab_focus()
+			car_button.queue_redraw()
 		return
 	garage_requested.emit()
 
@@ -1230,9 +1234,32 @@ func _apply_event_art_and_titles() -> void:
 	var forced := String(info.get("forced_car", ""))
 	if _car_sub != null:
 		_car_sub.text = "%s · Fixed" % car_name if forced != "" else car_name
+		_car_sub.add_theme_color_override("font_color", Color("#2f3645"))
 	if _start_sub != null:
 		var adv := String(info.get("class_advice", ""))
 		_start_sub.text = "%s  ·  %s" % [car_name, adv] if adv != "" else car_name
+
+## Returns the rival entries for an `opp`-opponent field in qualifying order (quali descending, matching Race.build_field).
+static func sorted_grid_rivals(opp: int, car_key: String, fclasses: PackedStringArray) -> Array[Dictionary]:
+	var list: Array[Dictionary] = []
+	for i in maxi(opp, 0):
+		var who: Dictionary = Drivers.ROSTER[i % Drivers.ROSTER.size()]
+		var ckey := String(fclasses[i]) if i < fclasses.size() and String(fclasses[i]) != "" else car_key
+		list.append({
+			"name": String(who.name),
+			"quali": float(who.get("quali", 0.0)),
+			"pace": float(who.get("pace", 0.0)),
+			"order": i,
+			"car_key": ckey,
+		})
+	list.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		var qa := float(a.quali)
+		var qb := float(b.quali)
+		if not is_equal_approx(qa, qb):
+			return qa > qb
+		return int(a.order) < int(b.order)
+	)
+	return list
 
 func _rebuild_grid_view() -> void:
 	if _grid_rows_box == null or _grid_brief_box == null:
@@ -1255,6 +1282,7 @@ func _rebuild_grid_view() -> void:
 		var total := opp + 1
 		var p_slot := clampi(int(info.get("grid_slot", total)), 1, total)
 		var fclasses: PackedStringArray = info.get("field_classes", PackedStringArray()) as PackedStringArray
+		var rivals_sorted := sorted_grid_rivals(opp, car_key, fclasses)
 		var rival_idx := 0
 		for slot in range(1, total + 1):
 			var is_player := slot == p_slot
@@ -1268,8 +1296,9 @@ func _rebuild_grid_view() -> void:
 			var pos_l := _text("P%d" % slot, 13, accent.lightened(0.25) if is_player else CmrStyle.MUTED, 900)
 			pos_l.custom_minimum_size.x = 34.0
 			rrow.add_child(pos_l)
-			var driver_name := "YOU" if is_player else String(Drivers.ROSTER[rival_idx % Drivers.ROSTER.size()].name)
-			var ckey := car_key if is_player else (String(fclasses[rival_idx]) if rival_idx < fclasses.size() and String(fclasses[rival_idx]) != "" else car_key)
+			var r_entry: Dictionary = rivals_sorted[rival_idx] if not is_player and rival_idx < rivals_sorted.size() else {}
+			var driver_name := "YOU" if is_player else String(r_entry.get("name", ""))
+			var ckey := car_key if is_player else String(r_entry.get("car_key", car_key))
 			if not is_player:
 				rival_idx += 1
 			var drv_l := _text(driver_name, 13, Color.WHITE if is_player else CmrStyle.TEXT, 800 if is_player else 600)

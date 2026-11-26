@@ -10,6 +10,7 @@ const SKY_CACHE := "user://sky_cache.cfg" ## each HDRI's sun position and bright
 const SKY_EXTS := ["hdr", "exr", "png", "jpg", "webp"] ## file types accepted as skies (assets/sky/)
 const IMAGE_EXTS := ["png", "jpg", "jpeg", "webp"] ## ... as textures
 const MODEL_EXTS := ["glb", "gltf"] ## ... as models
+const UNSAFE_USER_EXTS := ["import", "remap", "tres", "res", "scn"] ## resource/metadata files ignored under user://
 const TEXTURE_CACHE_SIZE := 4 ## texture sets kept loaded at once
 
 ## Material folders under assets/textures/ and the file-name hints for each map.
@@ -33,18 +34,26 @@ func _init() -> void:
 
 # ---------------- files ----------------
 
-## Files in assets/<sub> with one of the extensions, across both roots (imported or raw).
+## Only packaged res:// paths may go through ResourceLoader (a user:// .remap or .tres could run scripts).
+static func _is_packaged(path: String) -> bool:
+	return path.begins_with("res://")
+
+## Files in assets/<sub> with one of the extensions, across both roots (imported for res://, raw only for user://).
 static func list_files(sub: String, exts: Array) -> PackedStringArray:
 	var out := PackedStringArray()
 	for root in ROOTS:
 		var dir: String = root.path_join(sub)
 		if not DirAccess.dir_exists_absolute(dir):
 			continue
+		var packaged := _is_packaged(root)
 		for f in DirAccess.get_files_at(dir):
-			# exported builds list imported files as name.ext.import / name.ext.remap
-			var name := f.trim_suffix(".import").trim_suffix(".remap")
+			# exported builds list imported files as name.ext.import / name.ext.remap (res:// only)
+			var name := f.trim_suffix(".import").trim_suffix(".remap") if packaged else f
+			var ext := name.get_extension().to_lower()
+			if not packaged and UNSAFE_USER_EXTS.has(ext):
+				continue
 			var path: String = dir.path_join(name)
-			if exts.has(name.get_extension().to_lower()) and not out.has(path):
+			if exts.has(ext) and not out.has(path):
 				out.append(path)
 	out.sort()
 	return out
@@ -59,15 +68,18 @@ static func list_dirs(sub: String) -> PackedStringArray:
 					out.append(d)
 	return out
 
-## An Image from an imported texture or straight from the file on disk.
+## An Image from an imported texture (res:// only) or straight from the raw image file on disk.
 static func load_image(path: String) -> Image:
-	if ResourceLoader.exists(path):
+	if _is_packaged(path) and ResourceLoader.exists(path):
 		var tex := load(path) as Texture2D
 		if tex:
 			var img := tex.get_image()
 			if img and img.is_compressed():
 				img.decompress()
 			return img
+	var ext := path.get_extension().to_lower()
+	if not _is_packaged(path) and not SKY_EXTS.has(ext) and not IMAGE_EXTS.has(ext):
+		return null
 	var abs_path := ProjectSettings.globalize_path(path)
 	if not FileAccess.file_exists(abs_path):
 		return null
@@ -75,7 +87,7 @@ static func load_image(path: String) -> Image:
 	return raw
 
 static func load_texture(path: String, mipmaps := true) -> Texture2D:
-	if ResourceLoader.exists(path):
+	if _is_packaged(path) and ResourceLoader.exists(path):
 		var tex := load(path) as Texture2D
 		if tex and not mipmaps:
 			return tex
@@ -108,7 +120,7 @@ func _scan_skies() -> void:
 	var dirty := false
 	for path in files:
 		var stamp := FileAccess.get_modified_time(ProjectSettings.globalize_path(path))
-		if stamp == 0:
+		if stamp == 0 and _is_packaged(path):
 			stamp = FileAccess.get_modified_time(path + ".import")
 		var cached = cache.get_value("skies", path, {})
 		var info: Dictionary = cached if cached is Dictionary else {}
@@ -327,13 +339,18 @@ static func _load_model(path: String) -> Node:
 	return scene
 
 static func _load_model_raw(path: String) -> Node:
-	if ResourceLoader.exists(path):
+	if _is_packaged(path) and ResourceLoader.exists(path):
 		var packed := load(path) as PackedScene
 		if packed:
 			return packed.instantiate()
+	if not _is_packaged(path) and not MODEL_EXTS.has(path.get_extension().to_lower()):
+		return null
+	var abs_path := ProjectSettings.globalize_path(path)
+	if not FileAccess.file_exists(abs_path):
+		return null
 	var doc := GLTFDocument.new()
 	var state := GLTFState.new()
-	if doc.append_from_file(ProjectSettings.globalize_path(path), state) != OK:
+	if doc.append_from_file(abs_path, state) != OK:
 		push_warning("Tree model %s could not be read" % path)
 		return null
 	return doc.generate_scene(state)

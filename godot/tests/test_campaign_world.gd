@@ -322,6 +322,23 @@ func _world() -> void:
 		check(at >= 0 and ow.events[at].has("away"), "back from %s the car is not put back at the gate" % Campaign.STAGES[st].id)
 	var home := ow.spawn_event(0)
 	check(home >= 0 and not ow.events[home].has("away") and int(ow.events[home].stage) == 0, "back from stage 1 the car is not at its beacon")
+	# stage beacon card for a sprint stage (stage_wola) shows Campaign.length_label (no '1 laps') and Campaign.class_line
+	var wola_idx := Campaign.index_of("stage_wola")
+	var wola_ev := -1
+	for k in ow.events.size():
+		if not ow.events[k].has("live") and not ow.events[k].has("mission") and not ow.events[k].has("away") and int(ow.events[k].stage) == wola_idx:
+			wola_ev = k
+			break
+	check(wola_ev >= 0, "stage_wola beacon not found on the map")
+	if wola_ev >= 0:
+		var wola_st := Campaign.get_stage(wola_idx)
+		ow.drive.place(ow.events[wola_ev].pos as Vector2, 0.0)
+		ow._check_events()
+		check(ow.hud.card.visible, "stage_wola beacon card did not show")
+		check(ow.hud.card_body.text.contains(Campaign.length_label(wola_st)) and not ow.hud.card_body.text.contains("1 laps"),
+			"stage_wola beacon card length: '%s'" % ow.hud.card_body.text)
+		check(ow.hud.card_body.text.contains(Campaign.class_line(wola_st)),
+			"stage_wola beacon card missing class_line: '%s'" % ow.hud.card_body.text)
 	ow.queue_free()
 	await tree.process_frame
 	# (OpenWorld._save wrote the sandbox's open-world save: put it back as it was)

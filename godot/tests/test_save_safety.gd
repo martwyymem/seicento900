@@ -8,6 +8,7 @@ extends RefCounted
 var completed := false
 var errors: Array[String] = []
 
+const WORLD_ASSETS := preload("res://scripts/ui/world_assets.gd")
 const PAYLOAD := "res://tests/save_safety_payload.gd"
 const GARBAGE := ["[]", "\"x\"", "5", "null", "{}", "{\"stages\": 5}", "[1, 2, 3]", "{\"table\": 5}", "{\"tracks\": 7, \"v\": 1}",
 	"{\"tracks\": {\"a\": 5}, \"v\": 1}", "{\"v\": [1], \"tracks\": {}}", "{not json at all"]
@@ -23,6 +24,8 @@ func run() -> Array:
 	_world_progress()
 	_stores()
 	_game_loaders()
+	_world_assets()
+	_town_map_snapshot()
 	completed = true
 	return errors
 
@@ -247,3 +250,247 @@ func _game_loaders() -> void:
 			DirAccess.remove_absolute(p)
 		else:
 			_write(p, saves[p])
+
+# ---------------- WorldAssets (user://assets) ----------------
+func _write_bytes(path: String, bytes: PackedByteArray) -> void:
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	f.store_buffer(bytes)
+	f.close()
+
+func _write_evil_tres_at(path: String) -> void:
+	_write(path, "[gd_resource type=\"Resource\" load_steps=2 format=3]\n\n[ext_resource type=\"Script\" path=\"%s\" id=\"1\"]\n\n[resource]\nscript = ExtResource(\"1\")\n" % PAYLOAD)
+
+func _world_assets() -> void:
+	Engine.remove_meta("save_safety_ran")
+	var dirs := [
+		"user://assets",
+		"user://assets/sky",
+		"user://assets/textures",
+		"user://assets/textures/test_safety",
+		"user://assets/trees",
+		"user://assets/models",
+		"user://assets/models/trees",
+	]
+	var existed_dirs := {}
+	for d in dirs:
+		existed_dirs[d] = DirAccess.dir_exists_absolute(d)
+		DirAccess.make_dir_recursive_absolute(d)
+
+	var sky_cache_path: String = WORLD_ASSETS.SKY_CACHE
+	var created_files := [
+		"user://assets/textures/test_safety/ctrl.png.remap",
+		"user://assets/sky/evil.hdr.remap",
+		"user://assets/sky/evil.hdr.tres",
+		"user://assets/textures/test_safety/evil.png.remap",
+		"user://assets/textures/test_safety/evil.png.tres",
+		"user://assets/textures/test_safety/good_diff.png",
+		"user://assets/trees/evil.glb.remap",
+		"user://assets/trees/evil.glb.tres",
+		"user://assets/models/trees/evil.glb.remap",
+		"user://assets/models/trees/evil.glb.tres",
+		sky_cache_path,
+	]
+	var backups := {}
+	for p in created_files:
+		backups[p] = FileAccess.get_file_as_bytes(p) if FileAccess.file_exists(p) else null
+
+	# positive control: a .remap file under user://assets really does redirect ResourceLoader and run PAYLOAD
+	var ctrl_tres := _evil_tres("save_safety_wa_ctrl.tres")
+	_write("user://assets/textures/test_safety/ctrl.png.remap", "[remap]\n\npath=\"%s\"\n" % ctrl_tres)
+	ResourceLoader.load("user://assets/textures/test_safety/ctrl.png", "", ResourceLoader.CACHE_MODE_IGNORE)
+	check(_ran(), "positive control: user:// .remap did not redirect ResourceLoader to run the payload script")
+
+	# plant crafted .remap (pointing to evil .tres) and crafted .tres files with image/model suffixes
+	var evil_sky_tres := _evil_tres("save_safety_wa_sky.tres")
+	var evil_tex_tres := _evil_tres("save_safety_wa_tex.tres")
+	var evil_tree_tres := _evil_tres("save_safety_wa_tree.tres")
+	var evil_mtree_tres := _evil_tres("save_safety_wa_mtree.tres")
+	_write("user://assets/sky/evil.hdr.remap", "[remap]\n\npath=\"%s\"\n" % evil_sky_tres)
+	_write_evil_tres_at("user://assets/sky/evil.hdr.tres")
+	_write("user://assets/textures/test_safety/evil.png.remap", "[remap]\n\npath=\"%s\"\n" % evil_tex_tres)
+	_write_evil_tres_at("user://assets/textures/test_safety/evil.png.tres")
+	_write("user://assets/trees/evil.glb.remap", "[remap]\n\npath=\"%s\"\n" % evil_tree_tres)
+	_write_evil_tres_at("user://assets/trees/evil.glb.tres")
+	_write("user://assets/models/trees/evil.glb.remap", "[remap]\n\npath=\"%s\"\n" % evil_mtree_tres)
+	_write_evil_tres_at("user://assets/models/trees/evil.glb.tres")
+
+	# list_files must NOT strip .remap / .import or expose .tres under user://
+	var listed_sky: PackedStringArray = WORLD_ASSETS.list_files("sky", WORLD_ASSETS.SKY_EXTS)
+	var listed_tex: PackedStringArray = WORLD_ASSETS.list_files("textures/test_safety", WORLD_ASSETS.IMAGE_EXTS)
+	var listed_trees: PackedStringArray = WORLD_ASSETS.list_files("trees", WORLD_ASSETS.MODEL_EXTS)
+	var listed_mtrees: PackedStringArray = WORLD_ASSETS.list_files("models/trees", WORLD_ASSETS.MODEL_EXTS)
+	var listed_unsafe: PackedStringArray = WORLD_ASSETS.list_files("textures/test_safety", ["remap", "import", "tres", "res", "scn"])
+	check(not listed_sky.has("user://assets/sky/evil.hdr") and not listed_sky.has("user://assets/sky/evil.hdr.remap"),
+		"WorldAssets.list_files(sky) exposed .remap under user://: %s" % [listed_sky])
+	check(not listed_tex.has("user://assets/textures/test_safety/evil.png") and not listed_tex.has("user://assets/textures/test_safety/ctrl.png"),
+		"WorldAssets.list_files(textures/test_safety) exposed .remap under user://: %s" % [listed_tex])
+	check(not listed_trees.has("user://assets/trees/evil.glb") and not listed_trees.has("user://assets/trees/evil.glb.remap"),
+		"WorldAssets.list_files(trees) exposed .remap under user://: %s" % [listed_trees])
+	check(not listed_mtrees.has("user://assets/models/trees/evil.glb") and not listed_mtrees.has("user://assets/models/trees/evil.glb.remap"),
+		"WorldAssets.list_files(models/trees) exposed .remap under user://: %s" % [listed_mtrees])
+	check(listed_unsafe.is_empty(),
+		"WorldAssets.list_files accepted unsafe resource/metadata extensions under user://: %s" % [listed_unsafe])
+
+	# direct calls to load_image / load_texture / _load_model_raw on user:// paths must never trigger ResourceLoader
+	for p in [
+		"user://assets/sky/evil.hdr",
+		"user://assets/sky/evil.hdr.remap",
+		"user://assets/sky/evil.hdr.tres",
+		"user://assets/textures/test_safety/evil.png",
+		"user://assets/textures/test_safety/evil.png.remap",
+		"user://assets/textures/test_safety/evil.png.tres",
+	]:
+		check(WORLD_ASSETS.load_image(p) == null, "WorldAssets.load_image(%s) should return null" % p)
+		check(not _ran(), "WorldAssets.load_image(%s) ran the payload script" % p)
+		check(WORLD_ASSETS.load_texture(p) == null, "WorldAssets.load_texture(%s) should return null" % p)
+		check(not _ran(), "WorldAssets.load_texture(%s) ran the payload script" % p)
+	for p in [
+		"user://assets/trees/evil.glb",
+		"user://assets/trees/evil.glb.remap",
+		"user://assets/trees/evil.glb.tres",
+		"user://assets/models/trees/evil.glb",
+		"user://assets/models/trees/evil.glb.remap",
+		"user://assets/models/trees/evil.glb.tres",
+	]:
+		var node: Node = WORLD_ASSETS._load_model_raw(p)
+		check(node == null, "WorldAssets._load_model_raw(%s) should return null" % p)
+		if node != null:
+			node.free()
+		check(not _ran(), "WorldAssets._load_model_raw(%s) ran the payload script" % p)
+
+	# sky analyser and model loader wrappers also refuse user:// .remap / .tres without touching ResourceLoader
+	check(WORLD_ASSETS._analyse_sky("user://assets/sky/evil.hdr").is_empty(),
+		"WorldAssets._analyse_sky(evil.hdr) should fail cleanly")
+	check(not _ran(), "WorldAssets._analyse_sky() ran a payload script")
+	var wrapped_node: Node = WORLD_ASSETS._load_model("user://assets/models/trees/evil.glb")
+	check(wrapped_node == null, "WorldAssets._load_model(evil.glb) should return null")
+	if wrapped_node != null:
+		wrapped_node.free()
+	check(not _ran(), "WorldAssets._load_model() ran a payload script")
+
+	# legitimate raw PNG under user://assets/textures/test_safety/ still loads cleanly
+	var good_path := "user://assets/textures/test_safety/good_diff.png"
+	var src_img := Image.create(4, 4, false, Image.FORMAT_RGBA8)
+	src_img.fill(Color(0.25, 0.5, 0.75, 1.0))
+	var save_err := src_img.save_png(ProjectSettings.globalize_path(good_path))
+	check(save_err == OK, "could not write test PNG (%d)" % save_err)
+	var listed_good: PackedStringArray = WORLD_ASSETS.list_files("textures/test_safety", WORLD_ASSETS.IMAGE_EXTS)
+	check(listed_good.has(good_path), "WorldAssets.list_files missed legitimate user:// PNG: %s" % [listed_good])
+	var loaded_img: Image = WORLD_ASSETS.load_image(good_path)
+	check(loaded_img != null and loaded_img.get_width() == 4 and loaded_img.get_height() == 4,
+		"WorldAssets.load_image failed on legitimate user:// PNG")
+	if loaded_img != null:
+		var px := loaded_img.get_pixel(0, 0)
+		check(absf(px.r - 0.25) < 0.02 and absf(px.g - 0.5) < 0.02 and absf(px.b - 0.75) < 0.02,
+			"WorldAssets.load_image pixel mismatch: %s" % [px])
+	var loaded_tex: Texture2D = WORLD_ASSETS.load_texture(good_path)
+	check(loaded_tex != null and loaded_tex.get_width() == 4 and loaded_tex.get_height() == 4,
+		"WorldAssets.load_texture failed on legitimate user:// PNG")
+	check(not _ran(), "loading legitimate user:// PNG unexpectedly set save_safety_ran")
+
+	# restore backups and remove test files & newly created directories
+	for p in created_files:
+		if backups[p] == null:
+			if FileAccess.file_exists(p):
+				DirAccess.remove_absolute(p)
+		else:
+			_write_bytes(p, backups[p])
+	for p in [ctrl_tres, evil_sky_tres, evil_tex_tres, evil_tree_tres, evil_mtree_tres]:
+		if FileAccess.file_exists(p):
+			DirAccess.remove_absolute(p)
+	for i in range(dirs.size() - 1, -1, -1):
+		var d: String = dirs[i]
+		if not existed_dirs[d] and DirAccess.dir_exists_absolute(d):
+			DirAccess.remove_absolute(d)
+
+# ---------------- TownMap snapshot ----------------
+func _write_signed_snapshot(path: String, magic: String, payload: PackedByteArray) -> void:
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	f.store_buffer(magic.to_ascii_buffer())
+	f.store_buffer(TownMap._snapshot_digest(payload))
+	f.store_buffer(payload)
+	f.close()
+
+func _town_map_snapshot() -> void:
+	# plain-data validator rejects objects, callables, signals and RIDs at any depth
+	check(TownMap._plain_data({"a": [1, "x", Vector2.ONE, Rect2(), PackedFloat32Array([1.0])]}),
+		"TownMap._plain_data rejected valid plain data")
+	check(not TownMap._plain_data(RefCounted.new()), "TownMap._plain_data accepted a bare Object")
+	check(not TownMap._plain_data({"a": [RefCounted.new()]}), "TownMap._plain_data accepted a nested Object")
+	var bad_key_dict := {}
+	bad_key_dict[RefCounted.new()] = 1
+	check(not TownMap._plain_data(bad_key_dict), "TownMap._plain_data accepted an Object dictionary key")
+	check(not TownMap._plain_data({"cb": func(): pass}), "TownMap._plain_data accepted a Callable")
+	check(not TownMap._plain_data({"rid": RID()}), "TownMap._plain_data accepted an RID")
+	var sig_node := Node.new()
+	check(not TownMap._plain_data({"sig": Signal(sig_node, "ready")}), "TownMap._plain_data accepted a Signal")
+	sig_node.free()
+
+	var map := TownMap.load_map("brzeszcze")
+	if map == null:
+		check(false, "TownMap.load_map(\"brzeszcze\") failed")
+		return
+	var dir := SaveData.SANDBOX + "snap_safety_%d" % OS.get_process_id()
+	DirAccess.make_dir_recursive_absolute(dir)
+	var snap_path := map._snapshot_path("brzeszcze", dir)
+	check(snap_path != "", "TownMap._snapshot_path returned empty string")
+
+	# 1. garbage bytes
+	_write_bytes(snap_path, "not a snapshot at all".to_utf8_buffer())
+	check(not TownMap.new()._load_snapshot("brzeszcze", dir), "TownMap._load_snapshot accepted garbage bytes")
+
+	# 2. old headerless var_to_bytes blob
+	_write_bytes(snap_path, var_to_bytes({"key": "brzeszcze", "raw": {"name": "brzeszcze"}}))
+	check(not TownMap.new()._load_snapshot("brzeszcze", dir), "TownMap._load_snapshot accepted an old headerless var_to_bytes blob")
+
+	# 3. wrong-magic file
+	_write_signed_snapshot(snap_path, "SEICMAP0\n", var_to_bytes({"key": "brzeszcze", "raw": {"name": "brzeszcze"}}))
+	check(not TownMap.new()._load_snapshot("brzeszcze", dir), "TownMap._load_snapshot accepted a wrong-magic snapshot")
+
+	# 4. valid magic with corrupted/invalid payloads
+	_write_bytes(snap_path, TownMap.SNAPSHOT_MAGIC.to_ascii_buffer() + PackedByteArray([1, 2, 3, 4]))
+	check(not TownMap.new()._load_snapshot("brzeszcze", dir), "TownMap._load_snapshot accepted a truncated header after magic")
+	_write_bytes(snap_path, TownMap.SNAPSHOT_MAGIC.to_ascii_buffer() + PackedByteArray([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0xFF, 0xFE, 0xFD]))
+	check(not TownMap.new()._load_snapshot("brzeszcze", dir), "TownMap._load_snapshot accepted corrupted payload bytes after magic")
+	_write_signed_snapshot(snap_path, TownMap.SNAPSHOT_MAGIC, var_to_bytes([1, 2, 3]))
+	check(not TownMap.new()._load_snapshot("brzeszcze", dir), "TownMap._load_snapshot accepted a non-Dictionary payload")
+	_write_signed_snapshot(snap_path, TownMap.SNAPSHOT_MAGIC, var_to_bytes({"key": "other", "raw": {"a": 1}}))
+	check(not TownMap.new()._load_snapshot("brzeszcze", dir), "TownMap._load_snapshot accepted a mismatched map key")
+	_write_signed_snapshot(snap_path, TownMap.SNAPSHOT_MAGIC, var_to_bytes({"key": "brzeszcze", "raw": {"a": 1}, "bounds": "wrong_type"}))
+	check(not TownMap.new()._load_snapshot("brzeszcze", dir), "TownMap._load_snapshot accepted a malformed dictionary")
+
+	# 5. valid _save_snapshot round-trips cleanly, and detects wrong member types / bit flips / truncation
+	map._save_snapshot(dir)
+	check(FileAccess.file_exists(snap_path), "TownMap._save_snapshot did not write snapshot file")
+	var raw_bytes := FileAccess.get_file_as_bytes(snap_path)
+	var magic_bytes := TownMap.SNAPSHOT_MAGIC.to_ascii_buffer()
+	check(raw_bytes.slice(0, magic_bytes.size()) == magic_bytes, "TownMap snapshot missing versioned magic header")
+	var back := TownMap.new()
+	check(back._load_snapshot("brzeszcze", dir), "TownMap._load_snapshot failed on a valid snapshot")
+	check(back.key == map.key and back.name == map.name and back.bounds == map.bounds and back.road_pts.size() == map.road_pts.size() and back.buildings.size() == map.buildings.size(),
+		"TownMap snapshot round-trip lost map fields")
+	check(back.section_hash("roads") == map.section_hash("roads"), "TownMap snapshot round-trip lost section hashes")
+
+	# valid snapshot with one wrong-typed member (untyped array for typed road_pts) is rejected without error
+	var bad_state := {}
+	for n in map._snapshot_vars():
+		bad_state[n] = map.get(n)
+	bad_state["road_pts"] = [123]
+	_write_signed_snapshot(snap_path, TownMap.SNAPSHOT_MAGIC, var_to_bytes(bad_state))
+	check(not TownMap.new()._load_snapshot("brzeszcze", dir), "TownMap._load_snapshot accepted a wrong-typed member array")
+	bad_state["road_pts"] = map.road_pts
+	bad_state["bounds"] = "not a Rect2"
+	_write_signed_snapshot(snap_path, TownMap.SNAPSHOT_MAGIC, var_to_bytes(bad_state))
+	check(not TownMap.new()._load_snapshot("brzeszcze", dir), "TownMap._load_snapshot accepted a wrong-typed Rect2 member")
+
+	# bit-flipped and truncated valid snapshots fail cleanly without error
+	var flipped := raw_bytes.duplicate()
+	flipped[flipped.size() - 1] = flipped[flipped.size() - 1] ^ 0xFF
+	_write_bytes(snap_path, flipped)
+	check(not TownMap.new()._load_snapshot("brzeszcze", dir), "TownMap._load_snapshot accepted a bit-flipped snapshot")
+	_write_bytes(snap_path, raw_bytes.slice(0, magic_bytes.size() + 32))
+	check(not TownMap.new()._load_snapshot("brzeszcze", dir), "TownMap._load_snapshot accepted a truncated snapshot")
+
+	for fname in DirAccess.get_files_at(dir):
+		DirAccess.remove_absolute(dir.path_join(fname))
+	DirAccess.remove_absolute(dir)

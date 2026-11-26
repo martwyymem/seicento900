@@ -254,10 +254,15 @@ static func release(tree: SceneTree) -> void:
 	preload("res://scripts/ui/roadside_props.gd")._meshes.clear()
 	preload("res://scripts/ui/stage_dressing.gd")._spectator_meshes.clear()
 	CAR_VISUAL._shared.clear()
+	CAR_VISUAL._shared_cars.clear()
+	CAR_VISUAL._env_materials.clear()
+	CAR_VISUAL._driver_cache.clear()
 	WORLD._noise.clear()
 	WORLD._trackside.clear()
 	CmrStyle._fonts.clear()
 	Race._track_cache.clear()
+	Race._class_models.clear()
+	preload("res://scripts/world/map_missions.gd")._tracks.clear()
 	TownMap._cache.clear()
 	Brain._store = null
 	await tree.process_frame
