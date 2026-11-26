@@ -24,8 +24,9 @@ const MAP_HINTS := {
 var skies: Array[Dictionary] = []
 var _textures := {} ## path -> Texture2D (small LRU for sky panoramas)
 var _texture_order: Array[String] = []
-var _pending := {} ## path -> WorkerThreadPool task id
+var _pending := {} ## path -> WorkerThreadPool task id (raw user:// images)
 var _pending_images := {} ## path -> Image loaded by a worker
+var _pending_threaded := {} ## path -> true (packaged res:// skies via ResourceLoader threaded load)
 var _mutex := Mutex.new()
 var _material_cache := {}
 
@@ -234,12 +235,38 @@ func skies_of(kind: String) -> Array[Dictionary]:
 	out.sort_custom(func(a, b): return a.el < b.el)
 	return out
 
-## The panorama for a sky, or null while it is still loading on a worker thread (wait=false).
+## The panorama for a sky, or null while it is still loading asynchronously (wait=false).
+## Packaged res:// skies use ResourceLoader.load_threaded_request (avoiding ResourceLoader.load on a
+## WorkerThreadPool thread, which leaks a RefCounted in Godot 4.7.2, and preserving VRAM compression);
+## raw user:// files load via Image.load_from_file on WorkerThreadPool.
 func sky_texture(path: String, wait := false) -> Texture2D:
 	if _textures.has(path):
 		_texture_order.erase(path)
 		_texture_order.append(path)
 		return _textures[path]
+	if _is_packaged(path) and ResourceLoader.exists(path):
+		if wait:
+			if _pending_threaded.has(path):
+				_pending_threaded.erase(path)
+				_store(path, ResourceLoader.load_threaded_get(path) as Texture2D)
+			else:
+				_store(path, load_texture(path, false))
+			return _textures.get(path)
+		if not _pending_threaded.has(path):
+			if ResourceLoader.load_threaded_request(path) == OK:
+				_pending_threaded[path] = true
+				return null
+			_store(path, load_texture(path, false))
+			return _textures.get(path)
+		var status := ResourceLoader.load_threaded_get_status(path)
+		if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+			return null
+		_pending_threaded.erase(path)
+		if status == ResourceLoader.THREAD_LOAD_LOADED:
+			_store(path, ResourceLoader.load_threaded_get(path) as Texture2D)
+		else:
+			_store(path, null)
+		return _textures.get(path)
 	if not _pending.has(path):
 		if wait:
 			_store(path, load_texture(path, false))
@@ -275,6 +302,13 @@ func finish() -> void:
 	for id in _pending.values():
 		_wait_for(id)
 	_pending.clear()
+	_mutex.lock()
+	_pending_images.clear()
+	_mutex.unlock()
+	for path in _pending_threaded.keys():
+		if ResourceLoader.load_threaded_get_status(path) != ResourceLoader.THREAD_LOAD_INVALID_RESOURCE:
+			ResourceLoader.load_threaded_get(path)
+	_pending_threaded.clear()
 
 const WAIT_TIMEOUT_MSEC := 30000 ## max wait for an async panorama worker before giving up
 
