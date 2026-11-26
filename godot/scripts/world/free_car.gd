@@ -70,7 +70,7 @@ func _init(town: TownMap, car_model: CarModel = null) -> void:
 	car.physics = phys
 	car.control = "free"
 	car.fuel = 30.0
-	_surface_fn = func(x: float, y: float) -> int: return _surface_at(x, y)
+	_surface_fn = _surface_at
 
 ## Swaps the car for another model (the Hypercar Seicento): a fresh drivetrain, same place.
 func fit_model(m: CarModel) -> void:

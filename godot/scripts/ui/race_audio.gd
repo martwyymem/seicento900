@@ -73,13 +73,16 @@ func _ready() -> void:
 	AudioSettings.ensure_buses()
 	player.bus = "Engine" # Options → Audio → ENGINE; Engine sends to WorldAudio's Car bus
 	add_child(player)
-	player.play()
-	playback = player.get_stream_playback()
+	if DisplayServer.get_name() != "headless":
+		player.play()
+		playback = player.get_stream_playback()
 
 func _exit_tree() -> void:
 	if is_instance_valid(player):
 		player.stop()
+		player.stream = null
 	playback = null
+	generator = null
 
 func update_car(car, is_active: bool, weather = null) -> void:
 	active = is_active and car != null

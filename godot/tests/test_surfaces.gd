@@ -32,7 +32,10 @@ class PhysRig:
 		env.tc_on = false
 		env.esc_on = false
 		env.drift_assist = Race.DRIFT_ASSIST_ABS
-		env.surface = func(_x: float, _y: float) -> int: return surf
+		env.surface = _surface
+
+	func _surface(_x: float, _y: float) -> int:
+		return surf
 
 	func reset(v0: float) -> void:
 		car = RaceCar.new()

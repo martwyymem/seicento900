@@ -315,7 +315,9 @@ func _world(map: TownMap, list: Array[Poi], errors: Array[String], tree: SceneTr
 	ow.map = map
 	ow.progress = WorldProgress.new()
 	ow.world = Node3D.new()
+	ow.add_child(ow.world)
 	ow.route_mesh = MeshInstance3D.new()
+	ow.world.add_child(ow.route_mesh)
 	ow.drive = FreeCar.new(map)
 	ow._build_traps()
 	if ow.traps.size() != Poi.TRAP_COUNT or ow.pois.size() != list.size():

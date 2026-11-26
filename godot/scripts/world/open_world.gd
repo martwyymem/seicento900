@@ -304,6 +304,14 @@ func suspend() -> void:
 		traffic.clear()
 	hide()
 
+func _exit_tree() -> void:
+	if live and live.is_running():
+		live.abandon()
+	if surface_fx:
+		surface_fx.stop_all()
+	if builder and builder.festival:
+		builder.festival.stop_all()
+
 func _fit_view() -> void:
 	if not is_inside_tree():
 		return

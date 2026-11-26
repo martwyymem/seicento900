@@ -96,7 +96,10 @@ static func track_memory(key: String, nb: int) -> Memory:
 	m.bots = raw.get("bots", {}) if ok else {}
 	return m
 
-var race # Race
+var _race_id := 0
+var race: # Race (weak via instance ID so Brain <-> Race never forms a reference cycle)
+	get: return instance_from_id(_race_id) if _race_id != 0 else null
+	set(v): _race_id = v.get_instance_id() if v != null else 0
 var persist := false
 var tr: Track
 var key := ""

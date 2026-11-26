@@ -269,6 +269,13 @@ func dispose() -> void:
 		brain.race = null
 	if rc:
 		rc.race = null
+	if stage:
+		stage.race = null
+	if tt:
+		tt.race = null
+
+func _surface_at_car(x: float, y: float) -> int:
+	return surface_at(_surf_car, x, y)
 
 func _init(settings: RaceSettings, player_plan = null, seed_ := -1, models := {}) -> void:
 	car_model = models.get("car_model", CarModel.new())
@@ -277,7 +284,7 @@ func _init(settings: RaceSettings, player_plan = null, seed_ := -1, models := {}
 	spec = car_model.spec
 	phys = Physics.new(car_model)
 	_setup_cars[_setup_key(CarSetup.stock())] = [car_model, phys]
-	_surface_fn = func(x: float, y: float) -> int: return surface_at(_surf_car, x, y)
+	_surface_fn = _surface_at_car
 	s = settings
 	aid_abs = settings.aid("abs")
 	aid_tc = settings.aid("tc")
@@ -531,6 +538,17 @@ func _class_count(i: int) -> int:
 			n += 1
 	return n
 
+const DRIVER_PACE_CENTER := 0.6
+const DRIVER_PACE_WEIGHT := 0.9
+const DRIVER_QUALI_WEIGHT := 0.25
+
+## Deterministic qualifying score for a Drivers.ROSTER entry under a DifficultyProfile.race_params() row
+## (matches build_field() with zero RNG noise).
+static func expected_quali_score(who: Dictionary, diff: Dictionary, skill_boost := 0.0) -> float:
+	var spread := float(diff.get("spread", 0.0))
+	var skill := float(diff.get("skill", 0.0)) + (float(who.get("pace", 0.0)) - DRIVER_PACE_CENTER) * spread * DRIVER_PACE_WEIGHT + skill_boost
+	return skill + float(who.get("quali", 0.0)) * spread * DRIVER_QUALI_WEIGHT
+
 func build_field(player_plan) -> void:
 	mixed = false
 	for i in s.opponents:
@@ -552,7 +570,7 @@ func build_field(player_plan) -> void:
 		if who:
 			car = make_car(i + 1, who.name, Color(who.color), who.number, false, ck)
 			# the driver's own pace against the field, around the difficulty's level, and a little form on the day
-			car.skill = diff.skill + (who.pace - 0.6) * diff.spread * 0.9 + (rng.next() - 0.5) * diff.spread * 0.3
+			car.skill = diff.skill + (who.pace - DRIVER_PACE_CENTER) * diff.spread * DRIVER_PACE_WEIGHT + (rng.next() - 0.5) * diff.spread * 0.3
 			car.skill += s.skill_boost
 		else:
 			car = make_car(i + 1, BOTS[i][0], Color(BOTS[i][1]), BOT_NUMBERS[i], false, ck)
@@ -587,7 +605,7 @@ func build_field(player_plan) -> void:
 		apply_plan(car, pick)
 		car.strategy_label = Strategy.label(pick)
 		if who:
-			car.quali = car.skill + who.quali * diff.spread * 0.25 + (rng.next() - 0.5) * 0.012
+			car.quali = car.skill + who.quali * diff.spread * DRIVER_QUALI_WEIGHT + (rng.next() - 0.5) * 0.012
 		else:
 			car.quali = car.skill + (rng.next() - 0.5) * 0.02
 		if s.quali_grid.has("quali") and s.quali_grid.quali.has(str(car.id)):

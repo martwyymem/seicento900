@@ -47,7 +47,10 @@ const PILEUP_HOLD := 15.0 ## s the whole-circuit yellow stays out after the last
 const YELLOW_BEHIND := 2 ## sectors upstream of a double yellow that carry a yellow, so drivers see it coming
 const GIVE_BACK := 12.0 ## s to hand back a place taken under yellow / safety car before a penalty
 
-var race: Race
+var _race_id := 0
+var race: Race: # weak via instance ID so RaceControl <-> Race never forms a reference cycle
+	get: return instance_from_id(_race_id) as Race if _race_id != 0 else null
+	set(v): _race_id = v.get_instance_id() if v != null else 0
 var track: Track
 var flag := "green" ## green | sc | sc_in | red
 var red_state := "" ## slowing | suspended

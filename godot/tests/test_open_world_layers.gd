@@ -220,7 +220,8 @@ func _traffic_over(map: TownMap, ri: int, rev: bool, errors: Array[String]) -> i
 	var edges := _edges_of(map, ri, rev)
 	if edges.is_empty():
 		return 0
-	var tr := Traffic.new(map, Node3D.new(), null)
+	var tr_root := Node3D.new()
+	var tr := Traffic.new(map, tr_root, null)
 	var n := 0
 	for e in edges:
 		var pts := tr._edge_points(e)
@@ -239,7 +240,9 @@ func _traffic_over(map: TownMap, ri: int, rev: bool, errors: Array[String]) -> i
 				break
 			last = y
 			s += 0.5
+		(c.node as Node3D).free()
 		n += 1
+	tr_root.free()
 	return n
 
 func _edges_of(map: TownMap, ri: int, rev: bool) -> Array:
@@ -252,7 +255,8 @@ func _edges_of(map: TownMap, ri: int, rev: bool) -> Array:
 
 func _traffic_under(map: TownMap, under: Array, rev: bool, errors: Array[String]) -> void:
 	var road: int = under[0]
-	var tr := Traffic.new(map, Node3D.new(), null)
+	var tr_root := Node3D.new()
+	var tr := Traffic.new(map, tr_root, null)
 	for e in _edges_of(map, road, rev):
 		var pts := tr._edge_points(e)
 		var c := {"edge": e, "pts": pts, "len": Traffic._poly_len(pts), "s": 0.0, "i0": int(e[2]),
@@ -266,6 +270,8 @@ func _traffic_under(map: TownMap, under: Array, rev: bool, errors: Array[String]
 				errors.append("traffic under a bridge on street %d: %.2f m above the ground at %s" % [road, float(c.y) - map.ground(p.x, p.y), p])
 				break
 			s += 0.5
+		(c.node as Node3D).free()
+	tr_root.free()
 
 ## Respawning on a bridge puts the car on its deck, not on the street below.
 func _respawn(map: TownMap, ri: int, errors: Array[String]) -> void:
@@ -341,7 +347,8 @@ func _traffic_underpasses(map: TownMap, errors: Array[String]) -> void:
 		var ri: int = road_of.get(int(t.road), -1)
 		if ri < 0:
 			continue
-		var tr := Traffic.new(map, Node3D.new(), null)
+		var tr_root := Node3D.new()
+		var tr := Traffic.new(map, tr_root, null)
 		var found := false
 		for nid in map.node_edges:
 			if found:
@@ -386,7 +393,9 @@ func _traffic_underpasses(map: TownMap, errors: Array[String]) -> void:
 					errors.append("traffic car stuck before the underpass of street %d at %s (s %.0f of %.0f)" % [ri, t.c, float(c.s), s_c])
 				else:
 					passed += 1
+				(c.node as Node3D).free()
 				found = true
 				break
+		tr_root.free()
 	if passed < 4:
 		errors.append("only %d underpasses traversed by traffic" % passed)

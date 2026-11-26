@@ -64,10 +64,10 @@ detail under **Options**.
 Last updated 2026-11-26, at version 0.6.0. The full task list is in [`TASKS.md`](TASKS.md); the port status is in
 [`godot/README.md`](godot/README.md).
 
-**Next release (`0.6.1` polish & hardening)**
+**Landed on `main` for `0.6.1` (polish & hardening, awaiting release cut)**
 
-- Security: closing the remaining `user://assets` `ResourceLoader` path in `WorldAssets` and adding integrity/type validation to `TownMap` snapshots.
-- Open-world event polish: `EventField` finish-line accuracy, starting-grid & rival visual/hitbox alignment, sprint beacon cards, and release-gate/test-runner hygiene.
+- Security: closed the remaining `user://assets` `ResourceLoader` path in `WorldAssets` and added integrity/type validation (`SEICMAP1` magic, MD5 digest, plain-data & member-type checks) to `TownMap` snapshots.
+- Open-world event polish: fixed `EventField` finish-line accuracy, aligned starting-grid & rival visuals, added sprint length/class details to beacon cards, and hardened the release gate and headless test runners.
 
 **Playtest and feel tuning (by hand)**
 

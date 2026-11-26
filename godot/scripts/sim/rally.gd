@@ -259,7 +259,10 @@ static func make_rivals(difficulty: String, seed_: int, count := RIVALS, shift :
 
 ## The stage being driven: placed by Race when s.mode == "rally", ticked after every Race.step.
 class Stage:
-	var race: Race
+	var _race_id := 0
+	var race: Race:
+		get: return instance_from_id(_race_id) as Race if _race_id else null
+		set(v): _race_id = v.get_instance_id() if v else 0
 	var from := 0.0
 	var length := 0.0
 	var split_at := PackedFloat64Array() ## m from the stage start of each split, the finish last

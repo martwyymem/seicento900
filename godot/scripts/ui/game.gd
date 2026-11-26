@@ -499,9 +499,12 @@ func _ready() -> void:
 	add_child(loading_screen)
 	_build_menu_prompt()
 	_apply_layout_safe_zone()
-	Input.joy_connection_changed.connect(func(_device: int, _connected: bool) -> void: _refresh_prompts())
+	Input.joy_connection_changed.connect(_on_joy_connection_changed)
 	_show_home()
 	_fit_3d_views.call_deferred()
+
+func _on_joy_connection_changed(_device: int, _connected: bool) -> void:
+	_refresh_prompts()
 
 ## A and B work the dialogs, the pause menu and the results like Enter and Esc (Godot maps only the keys).
 func _map_pad_buttons() -> void:
@@ -4619,17 +4622,25 @@ func _pump_track_prefetch() -> void:
 			continue
 		if job[1] == "track" and job[0] == _rush_key and _rush_task != -1:
 			continue # the rush worker is building it for the page
+		var key: String = job[0]
+		var def: TrackDef = null
+		if job[1] == "track":
+			if cached == null:
+				def = Track.load_def(key)
+		else:
+			def = cached.cfg if cached != null and cached.cfg != null else Track.load_def(key)
 		_prefetch_job = job
-		_prefetch_task = WorkerThreadPool.add_task(_prefetch_work.bind(job[0], job[1], cached == null), false, "Prefetch %s %s" % job)
+		_prefetch_task = WorkerThreadPool.add_task(_prefetch_work.bind(key, job[1], def), false, "Prefetch %s %s" % job)
 		return
 
 ## Worker thread: touches nothing shared (a Track of its own; for "cal", one that is never handed over).
+## TrackDef is loaded on the main thread before dispatch so ResourceLoader.load() never runs off-thread.
 ## "track" leaves [Track or null if one is cached already, the circuit map's prepared surroundings].
-func _prefetch_work(key: String, phase: String, build_track := true) -> void:
+func _prefetch_work(key: String, phase: String, def: TrackDef = null) -> void:
 	if phase == "track":
-		_prefetch_result = [Track.new(Track.load_def(key)) if build_track else null, MENU_TRACK_ART.prepare_env(key)]
+		_prefetch_result = [Track.new(def) if def != null else null, MENU_TRACK_ART.prepare_env(key)]
 	else:
-		_prefetch_result = Strategy.new(CarModel.new(), Tyres.new()).calibrate(Track.new(Track.load_def(key)))
+		_prefetch_result = Strategy.new(CarModel.new(), Tyres.new()).calibrate(Track.new(def))
 
 ## Main thread: a worker's [Track, map surroundings] into Race's track cache and the map's, unless already there.
 func _store_prefetched(key: String, result) -> void:
@@ -4686,12 +4697,13 @@ func _pump_track_rush() -> void:
 		return
 	if _prefetch_task != -1 and _prefetch_job == [key, "track"]:
 		return # the background worker is on it already
+	var rush_def: TrackDef = null if Race._track_cache.has(key) else Track.load_def(key)
 	_rush_key = key # one at a time: a quick ◂ ▸ run builds only the circuit it rests on next
-	_rush_task = WorkerThreadPool.add_task(_rush_work.bind(key, not Race._track_cache.has(key)), false, "Build %s" % key)
+	_rush_task = WorkerThreadPool.add_task(_rush_work.bind(key, rush_def), false, "Build %s" % key)
 
 ## Worker thread, as _prefetch_work.
-func _rush_work(key: String, build_track: bool) -> void:
-	_rush_result = [Track.new(Track.load_def(key)) if build_track else null, MENU_TRACK_ART.prepare_env(key)]
+func _rush_work(key: String, def: TrackDef = null) -> void:
+	_rush_result = [Track.new(def) if def != null else null, MENU_TRACK_ART.prepare_env(key)]
 
 ## Moves a circuit's prefetch to the front of the queue (the page is on it now).
 func _prioritise_track_prefetch(key: String) -> void:
@@ -4721,12 +4733,20 @@ static func _join_worker_task(task_id: int, label: String) -> void:
 	WorkerThreadPool.wait_for_task_completion(task_id)
 
 func _exit_tree() -> void:
+	if Input.joy_connection_changed.is_connected(_on_joy_connection_changed):
+		Input.joy_connection_changed.disconnect(_on_joy_connection_changed)
 	if _prefetch_task != -1:
 		_join_worker_task(_prefetch_task, "prefetch")
 		_prefetch_task = -1
 	if _rush_task != -1:
 		_join_worker_task(_rush_task, "rush")
 		_rush_task = -1
+	_prefetch_queue.clear()
+	_prefetch_result = null
+	_rush_result = null
+	if race:
+		race.dispose()
+		race = null
 
 func _notification(what: int) -> void:
 	# keep what the bots learned if the window is closed mid-race

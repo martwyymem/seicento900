@@ -38,6 +38,30 @@ func _init() -> void:
 static func _is_packaged(path: String) -> bool:
 	return path.begins_with("res://")
 
+## True when a packaged res:// entry has either its raw file or an imported target on disk/in the PCK
+## (tracked .hdr.import files for optional unfetched art exist in a clean checkout without .hdr or .ctex).
+static func _packaged_entry_present(dir: String, entry_name: String, asset_path: String) -> bool:
+	if FileAccess.file_exists(asset_path):
+		return true
+	if not entry_name.ends_with(".import") and not entry_name.ends_with(".remap"):
+		return false
+	var cfg := ConfigFile.new()
+	if SaveData.load_cfg_into(cfg, dir.path_join(entry_name)) != OK:
+		return false
+	if cfg.has_section("deps"):
+		var dests = cfg.get_value("deps", "dest_files", [])
+		if dests is Array:
+			for d in dests:
+				if d is String and FileAccess.file_exists(d):
+					return true
+	if cfg.has_section("remap"):
+		for k in cfg.get_section_keys("remap"):
+			if k == "path" or k.begins_with("path."):
+				var target = cfg.get_value("remap", k, "")
+				if target is String and FileAccess.file_exists(target):
+					return true
+	return false
+
 ## Files in assets/<sub> with one of the extensions, across both roots (imported for res://, raw only for user://).
 static func list_files(sub: String, exts: Array) -> PackedStringArray:
 	var out := PackedStringArray()
@@ -53,6 +77,8 @@ static func list_files(sub: String, exts: Array) -> PackedStringArray:
 			if not packaged and UNSAFE_USER_EXTS.has(ext):
 				continue
 			var path: String = dir.path_join(name)
+			if packaged and not _packaged_entry_present(dir, f, path):
+				continue
 			if exts.has(ext) and not out.has(path):
 				out.append(path)
 	out.sort()

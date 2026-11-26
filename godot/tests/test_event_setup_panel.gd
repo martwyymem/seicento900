@@ -48,6 +48,7 @@ func run() -> Array:
 	DifficultyProfile.current = DifficultyProfile.defaults()
 
 	await _test_headers_and_layout(profile_path)
+	_test_grid_sort_weighting()
 	await _test_profile_editing_and_save(profile_path)
 	await _test_callbacks_and_buttons(profile_path)
 	await _test_controller_focus_and_stick(profile_path)
@@ -167,12 +168,13 @@ func _test_headers_and_layout(profile_path: String) -> void:
 	check(p.rivals_label.text.contains("Grid: Pole") and p.rivals_label.text.contains("6 rivals"),
 		"live event rivals/grid: '%s'" % p.rivals_label.text)
 
-	# Verify Starting Grid rows are ordered by quali descending (matching Race.build_field) with YOU on Pole (P1)
+	# Verify Starting Grid rows are ordered by deterministic Race.expected_quali_score descending with YOU on Pole (P1)
 	p.open_grid()
 	await tree.process_frame
 	var grid_rows := p._grid_rows_box.get_children()
 	check(grid_rows.size() == 7, "live sprint grid row count: %d (want 7)" % grid_rows.size())
-	var rival_qualis: Array[float] = []
+	var live_diff := EventSetupPanel.effective_diff_params(p.info)
+	var rival_scores: Array[float] = []
 	var rival_names: Array[String] = []
 	for idx in grid_rows.size():
 		var rrow := (grid_rows[idx] as PanelContainer).get_child(0) as HBoxContainer
@@ -185,12 +187,13 @@ func _test_headers_and_layout(profile_path: String) -> void:
 			var d_entry := Drivers.find(drv_txt)
 			check(not d_entry.is_empty(), "unknown driver '%s' in grid row %d" % [drv_txt, idx + 1])
 			rival_names.append(drv_txt)
-			rival_qualis.append(float(d_entry.get("quali", 0.0)))
-	for i in range(1, rival_qualis.size()):
-		check(rival_qualis[i - 1] >= rival_qualis[i] - 1e-6,
-			"grid rows not ordered by quali descending at %d: %s (%s)" % [i, rival_names, rival_qualis])
-	check(rival_names.size() >= 3 and rival_names[0] == "Ayrton Senna" and rival_names[1] == "Michael Schumacher",
-		"quali sort did not place Schumacher (0.5) ahead of Button (-0.3) and Prost (-0.4): %s" % [rival_names])
+			rival_scores.append(Race.expected_quali_score(d_entry, live_diff))
+	for i in range(1, rival_scores.size()):
+		check(rival_scores[i - 1] >= rival_scores[i] - 1e-9,
+			"grid rows not ordered by expected quali score descending at %d: %s (%s)" % [i, rival_names, rival_scores])
+	var want_6 := ["Ayrton Senna", "Michael Schumacher", "Alain Prost", "Colin McRae", "Jenson Button", "David Coulthard"]
+	check(rival_names == want_6,
+		"6-rival grid order mismatch (expected pace+quali weighting with Prost P3, Coulthard P6): got %s, want %s" % [rival_names, want_6])
 
 	for canvas: Vector2 in [Vector2(1600, 900), Vector2(1440, 900), Vector2(1600, 1200), Vector2(2133, 900), Vector2(1231, 692)]:
 		host.size = canvas
@@ -224,6 +227,146 @@ func _test_headers_and_layout(profile_path: String) -> void:
 	p.cancel()
 	host.queue_free()
 	await tree.process_frame
+
+## Verifies Starting Grid preview sort weighting aligns with Race.build_field() and EventField across the full
+## Drivers.ROSTER, difficulty spreads, rival ladder steps, tie-breaks, and actual Race / EventField builds.
+func _test_grid_sort_weighting() -> void:
+	# 1. Race.expected_quali_score matches the exact Race.build_field() deterministic formula across spreads and skill_boost
+	var diffs: Array[Dictionary] = [
+		DifficultyProfile.NOVICE_RACE,
+		Race.DIFFICULTY.easy,
+		Race.DIFFICULTY.medium,
+		Race.DIFFICULTY.hard,
+		Race.DIFFICULTY.alien,
+		DifficultyProfile.race_params("medium", 0.5),
+		DifficultyProfile.race_params("hard", -0.5),
+	]
+	for diff in diffs:
+		for who in Drivers.ROSTER:
+			var expected := float(diff.skill) + (float(who.pace) - 0.6) * float(diff.spread) * 0.9 + float(who.quali) * float(diff.spread) * 0.25
+			var got := Race.expected_quali_score(who, diff)
+			check(absf(got - expected) < 1e-12,
+				"expected_quali_score mismatch for %s at spread %.4f: got %.9f want %.9f" % [who.name, float(diff.spread), got, expected])
+			var got_boost := Race.expected_quali_score(who, diff, 0.015)
+			check(absf(got_boost - (expected + 0.015)) < 1e-12,
+				"expected_quali_score skill_boost mismatch for %s: got %.9f want %.9f" % [who.name, got_boost, expected + 0.015])
+
+	# 2. Default optional diff parameter stays backwards-compatible (defaults to Race.DIFFICULTY.medium) and keeps field_classes per driver
+	var mixed_classes := PackedStringArray(["sandero", "golf4", "stock", "i20", "focus", "v50"])
+	var default_6 := EventSetupPanel.sorted_grid_rivals(6, "stock", mixed_classes)
+	var medium_6 := EventSetupPanel.sorted_grid_rivals(6, "stock", mixed_classes, Race.DIFFICULTY.medium)
+	check(default_6 == medium_6, "sorted_grid_rivals default diff did not match Race.DIFFICULTY.medium")
+	for row in default_6:
+		var idx := int(row.order)
+		check(String(row.car_key) == String(mixed_classes[idx]),
+			"car_key lost mapping after sort for %s (order %d): got '%s' want '%s'" % [row.name, idx, row.car_key, mixed_classes[idx]])
+		check(absf(float(row.quali_score) - Race.expected_quali_score(Drivers.ROSTER[idx], Race.DIFFICULTY.medium)) < 1e-12,
+			"stored quali_score does not match expected_quali_score for %s" % row.name)
+
+	# 3. Full 15-driver roster order across all positive difficulty spreads (including Alien where Hamilton vs Verstappen is 5e-5)
+	var want_15 := [
+		"Ayrton Senna", "Lewis Hamilton", "Max Verstappen", "Michael Schumacher",
+		"Fernando Alonso", "Charles Leclerc", "Mika Häkkinen", "Sebastian Vettel",
+		"Alain Prost", "Nigel Mansell", "Kimi Räikkönen", "Niki Lauda",
+		"Colin McRae", "Jenson Button", "David Coulthard",
+	]
+	var prev_span := INF
+	for diff in [DifficultyProfile.NOVICE_RACE, Race.DIFFICULTY.easy, Race.DIFFICULTY.medium, Race.DIFFICULTY.hard, Race.DIFFICULTY.alien]:
+		var sorted_15 := EventSetupPanel.sorted_grid_rivals(Drivers.ROSTER.size(), "stock", PackedStringArray(), diff)
+		var names: Array[String] = []
+		for i in sorted_15.size():
+			names.append(String(sorted_15[i].name))
+			if i > 0:
+				check(float(sorted_15[i - 1].quali_score) >= float(sorted_15[i].quali_score),
+					"sorted_grid_rivals not non-increasing at %d for spread %.4f" % [i, float(diff.spread)])
+		check(names == want_15, "15-driver grid order mismatch at spread %.4f: got %s" % [float(diff.spread), names])
+		var span := float(sorted_15[0].quali_score) - float(sorted_15[sorted_15.size() - 1].quali_score)
+		check(absf(span - 0.97 * float(diff.spread)) < 1e-12,
+			"score span at spread %.4f: got %.9f want %.9f" % [float(diff.spread), span, 0.97 * float(diff.spread)])
+		check(span < prev_span, "score span did not tighten with narrower difficulty spread (%.6f vs %.6f)" % [span, prev_span])
+		prev_span = span
+
+	# 4. Zero-spread and wrapped-roster tie-breaking preserve roster index order (matching Race._stable_sort)
+	var zero_sorted := EventSetupPanel.sorted_grid_rivals(Drivers.ROSTER.size(), "stock", PackedStringArray(), {"skill": 0.95, "spread": 0.0})
+	for i in zero_sorted.size():
+		check(int(zero_sorted[i].order) == i and String(zero_sorted[i].name) == String(Drivers.ROSTER[i].name),
+			"zero-spread tie-break broke roster order at %d: %s" % [i, zero_sorted[i]])
+	var wrapped := EventSetupPanel.sorted_grid_rivals(Drivers.ROSTER.size() + 3, "stock", PackedStringArray(), Race.DIFFICULTY.medium)
+	var senna_orders: Array[int] = []
+	for row in wrapped:
+		if String(row.name) == "Ayrton Senna":
+			senna_orders.append(int(row.order))
+	check(senna_orders == [0, 15], "wrapped duplicate tie-break did not preserve order ascending: %s" % [senna_orders])
+
+	# 5. Effective difficulty mapping matches Campaign.configure_stage() across all rival steps (including fractional level_shift)
+	for st_id in ["stage_1", "stage_3", "stage_wola", "stage_eifel", "stage_10"]:
+		var st_idx := Campaign.index_of(st_id)
+		var st := Campaign.get_stage(st_idx)
+		var desc := EventSetupPanel.describe_stage(st_idx, "stock")
+		for step in DifficultyProfile.STEPS.size():
+			var rs := RaceSettings.new()
+			Campaign.configure_stage(rs, st, step)
+			var sim_diff := DifficultyProfile.race_params(rs.difficulty, rs.difficulty_shift)
+			var ui_diff := EventSetupPanel.effective_diff_params(desc, step)
+			check(absf(float(ui_diff.skill) - float(sim_diff.skill)) < 1e-9
+				and absf(float(ui_diff.spread) - float(sim_diff.spread)) < 1e-9,
+				"effective_diff_params diverged from Campaign.configure_stage for %s step %d: ui=%s sim=%s" % [st_id, step, ui_diff, sim_diff])
+	var frac_stage := Campaign.get_stage(Campaign.index_of("stage_3"))
+	frac_stage["difficulty"] = "medium"
+	frac_stage["level_shift"] = 0.5
+	var frac_desc := {"kind": "stage", "base_difficulty": "medium", "level_shift": 0.5}
+	for step in DifficultyProfile.STEPS.size():
+		var rs := RaceSettings.new()
+		Campaign.configure_stage(rs, frac_stage, step)
+		var sim_diff := DifficultyProfile.race_params(rs.difficulty, rs.difficulty_shift)
+		var ui_diff := EventSetupPanel.effective_diff_params(frac_desc, step)
+		check(absf(float(ui_diff.skill) - float(sim_diff.skill)) < 1e-9
+			and absf(float(ui_diff.spread) - float(sim_diff.spread)) < 1e-9,
+			"effective_diff_params diverged on fractional level_shift step %d: ui=%s sim=%s" % [step, ui_diff, sim_diff])
+
+	# 6. Effective difficulty mapping matches EventField -> Race.build_field() for missions/live events (incl. out-of-range fallback)
+	var line := PackedVector2Array([Vector2.ZERO, Vector2(400.0, 0.0)])
+	for base_d in ["easy", "medium", "hard", "alien"]:
+		var live_desc := EventSetupPanel.describe_live({"id": "t", "kind": "race", "mkind": "sprint", "length": 400.0, "rivals": 6, "difficulty": base_d}, null, "stock")
+		for step in [0, DifficultyProfile.AVERAGE, 3, 6]:
+			var shift := DifficultyProfile.shift_of(step)
+			var ef := EventField.new(line, "stock", 6, 42, {"difficulty": base_d, "difficulty_shift": shift})
+			var ui_diff := EventSetupPanel.effective_diff_params(live_desc, step)
+			check(absf(float(ui_diff.skill) - float(ef.race.diff_params.skill)) < 1e-9
+				and absf(float(ui_diff.spread) - float(ef.race.diff_params.spread)) < 1e-9,
+				"effective_diff_params diverged from EventField for %s step %d: ui=%s ef=%s" % [base_d, step, ui_diff, ef.race.diff_params])
+			# Verify every EventField bot's actual quali lies within the exact build_field() RNG envelope around expected_quali_score
+			var max_rng := float(ef.race.diff_params.spread) * 0.15 + 0.006 + 1e-6
+			for b in ef.bots:
+				var who := Drivers.find(b.name)
+				var exp_q := Race.expected_quali_score(who, ef.race.diff_params)
+				check(absf(b.quali - exp_q) <= max_rng,
+					"EventField bot %s quali %.6f outside build_field RNG bound of expected %.6f (±%.6f)" % [b.name, b.quali, exp_q, max_rng])
+			ef.dispose()
+
+	# 7. Real Race.build_field() with skill_boost and full 15-driver roster: exact RNG envelope and descending quali sort
+	var st_race := RaceSettings.new()
+	st_race.track = "gp"
+	st_race.opponents = Drivers.ROSTER.size()
+	st_race.difficulty = "medium"
+	st_race.difficulty_shift = 0.5
+	st_race.skill_boost = 0.012
+	st_race.real_drivers = true
+	st_race.pits_enabled = false
+	var race := Race.new(st_race, null, 12345)
+	var r_max_rng := float(race.diff_params.spread) * 0.15 + 0.006 + 1e-6
+	var prev_q := INF
+	for c in race.cars:
+		if c.is_player:
+			continue
+		var who := Drivers.find(c.name)
+		check(not who.is_empty(), "Race bot '%s' not found in Drivers.ROSTER" % c.name)
+		var exp_q := Race.expected_quali_score(who, race.diff_params, st_race.skill_boost)
+		check(absf(c.quali - exp_q) <= r_max_rng,
+			"Race bot %s quali %.6f outside RNG bound of expected %.6f (±%.6f)" % [c.name, c.quali, exp_q, r_max_rng])
+		check(c.quali <= prev_q + 1e-12, "Race.build_field bots not sorted descending by quali at %s" % c.name)
+		prev_q = c.quali
+	race.dispose()
 
 ## Changing every selector on the Settings sub-page writes DifficultyProfile.current, saves to disk, and updates fan reward.
 func _test_profile_editing_and_save(profile_path: String) -> void:

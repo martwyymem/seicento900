@@ -101,6 +101,8 @@ func _free(tr: Traffic) -> void:
 	for c in tr.cars:
 		(c.node as Node3D).free()
 	tr.cars.clear()
+	if is_instance_valid(tr.root):
+		tr.root.free()
 
 ## A car comes up behind a slower one and settles behind it: never closer than a car's length, no hard braking.
 func _follow(errors: Array[String]) -> void:
@@ -356,6 +358,7 @@ func _signals(errors: Array[String]) -> void:
 				break
 	if found.is_empty():
 		errors.append("no traffic edge runs through a signal's stop line")
+		_free(tr)
 		return
 	var h: Array = found[2]
 	var red_t := -1.0

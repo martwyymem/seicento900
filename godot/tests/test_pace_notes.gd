@@ -13,6 +13,7 @@ func run() -> Array:
 	_jumps(errors)
 	_narrows(errors)
 	_finish_calls(errors)
+	_hud_icons(errors)
 	_braking_cues(errors)
 	_service(errors)
 	_splits(errors)
@@ -221,6 +222,134 @@ func _called(cd: CoDriver, say: String) -> bool:
 		if nt.has("say") and nt.say == say:
 			return true
 	return false
+
+## Co-driver HUD icons: RaceHud.note_icon_kind classifies every note grade (including real PaceNotes.with_finish
+## calls), and _draw_note_box emits distinct, non-empty, strictly-bounded vector icons for crest, jump, narrows,
+## and finish at both full (74x74) and preview (46x46) box sizes.
+func _hud_icons(errors: Array[String]) -> void:
+	# 1. Classification on synthetic notes and fallbacks
+	var kind_cases := [
+		[{"dir": 0, "grade": "crest", "caution": false}, "crest"],
+		[{"dir": 0, "grade": "jump", "caution": false}, "jump"],
+		[{"dir": 0, "grade": "narrows", "caution": false}, "narrows"],
+		[{"dir": 0, "grade": "finish", "tag": "200 TO FINISH", "caution": false}, "finish"],
+		[{"dir": 0, "grade": "finish", "tag": "FLYING FINISH", "caution": false}, "finish"],
+		[{"dir": 0, "grade": "unknown_straight", "caution": false}, "crest"],
+		[{"dir": 0}, "crest"],
+		[{"dir": 1, "grade": "square", "caution": false}, "turn"],
+		[{"dir": -1, "grade": "hairpin", "caution": true}, "turn"],
+		[{"dir": 1, "grade": "jump", "caution": false}, "turn"],
+	]
+	for kc in kind_cases:
+		var got := RaceHud.note_icon_kind(kc[0])
+		if got != kc[1]:
+			errors.append("note_icon_kind(%s) should be '%s', got '%s'" % [kc[0], kc[1], got])
+
+	# 2. Classification on real PaceNotes.with_finish() notes
+	var base := PaceNotes.new(Race.get_track("monza"))
+	var with_fin := PaceNotes.with_finish(base, 3000.0)
+	var finish_tags: Array[String] = []
+	var saw_turn := false
+	for nt in with_fin.notes:
+		var k := RaceHud.note_icon_kind(nt)
+		if nt.dir != 0:
+			saw_turn = true
+			if k != "turn":
+				errors.append("real turn note %s mapped to '%s' instead of 'turn'" % [nt.grade, k])
+		elif nt.grade == "finish":
+			if k != "finish":
+				errors.append("real finish note '%s' mapped to '%s' instead of 'finish'" % [nt.get("tag", ""), k])
+			finish_tags.append(String(nt.get("tag", "")))
+	if not saw_turn:
+		errors.append("PaceNotes.with_finish() produced no turn notes to check")
+	if not (finish_tags.has("200 TO FINISH") and finish_tags.has("FLYING FINISH")):
+		errors.append("PaceNotes.with_finish() should produce both finish calls, got %s" % [finish_tags])
+
+	# 3. Geometry batching, bounds, alpha, brake_alert tinting, caution tab, and distinctness
+	var hud := RaceHud.new()
+	var straight_kinds := ["crest", "jump", "narrows", "finish"]
+	var boxes := [
+		[Rect2(0, 0, 74, 74), 1.0],
+		[Rect2(0, 0, 46, 46), 0.85],
+		[Rect2(120, 16, 74, 74), 1.0],
+	]
+	for bspec in boxes:
+		var box: Rect2 = bspec[0]
+		var alpha: float = bspec[1]
+		var frame_w := 3.0 if box.size.x > 60.0 else 2.0
+		var frame_half := frame_w * 0.5
+		var outer := box.grow(frame_half + 0.01)
+		var inner := box.grow(-(frame_half + 1.0))
+		var signatures := {}
+		for kind in straight_kinds:
+			var note := {"dir": 0, "grade": kind, "caution": false}
+			hud._tri_points.clear()
+			hud._tri_colors.clear()
+			hud._tri_indices.clear()
+			hud._draw_note_box(box, note, alpha)
+			var pts := hud._tri_points.duplicate()
+			var cols := hud._tri_colors.duplicate()
+			var idxs := hud._tri_indices.duplicate()
+			if pts.size() <= 20 or idxs.is_empty() or idxs.size() % 3 != 0 or pts.size() != cols.size():
+				errors.append("%s at %s emitted invalid triangle batch (pts=%d cols=%d idxs=%d)" % [kind, box, pts.size(), cols.size(), idxs.size()])
+				continue
+			for idx in idxs:
+				if idx < 0 or idx >= pts.size():
+					errors.append("%s at %s emitted out-of-range triangle index %d (pts=%d)" % [kind, box, idx, pts.size()])
+					break
+			# Box chrome (first 20 verts: fill rect + 4-bar frame) stays within box + frame_half;
+			# all icon vertices (index 20+) stay strictly inside box and clear of the inner frame edge.
+			for i in pts.size():
+				var p := pts[i]
+				if not outer.has_point(p):
+					errors.append("%s at %s vertex %d %s escaped box+frame %s" % [kind, box, i, p, outer])
+					break
+				if i >= 20 and not inner.has_point(p):
+					errors.append("%s at %s icon vertex %d %s not strictly inside inner box %s" % [kind, box, i, p, inner])
+					break
+				if cols[i].a > alpha + 1e-4:
+					errors.append("%s at %s vertex %d alpha %.3f exceeds %.3f" % [kind, box, i, cols[i].a, alpha])
+					break
+			# Direct straight-icon check: every single vertex stays strictly inside box
+			hud._tri_points.clear()
+			hud._tri_colors.clear()
+			hud._tri_indices.clear()
+			hud._draw_straight_icon(box, kind, box.size.x * 0.08, Color(0, 0, 0, alpha))
+			if hud._tri_points.is_empty() or hud._tri_indices.is_empty():
+				errors.append("_draw_straight_icon(%s, %s) emitted no geometry" % [kind, box])
+			for p in hud._tri_points:
+				if not inner.has_point(p):
+					errors.append("_draw_straight_icon(%s, %s) vertex %s not strictly inside %s" % [kind, box, p, inner])
+					break
+			# Geometry fingerprint of the icon vertices (rounded to 0.01 px)
+			var sig_parts: PackedStringArray = []
+			for p in hud._tri_points:
+				sig_parts.append("%.2f,%.2f" % [p.x, p.y])
+			signatures[kind] = "|".join(sig_parts)
+		for i in straight_kinds.size():
+			for j in range(i + 1, straight_kinds.size()):
+				var ka: String = straight_kinds[i]
+				var kb: String = straight_kinds[j]
+				if signatures.has(ka) and signatures.has(kb) and signatures[ka] == signatures[kb]:
+					errors.append("straight icons '%s' and '%s' produced identical geometry at %s" % [ka, kb, box])
+
+	# 4. brake_alert fill tinting and caution red '!' tab work seamlessly on straight notes
+	var tint := Color(0.95, 0.15, 0.12, 1.0)
+	hud._tri_points.clear()
+	hud._tri_colors.clear()
+	hud._tri_indices.clear()
+	hud._draw_note_box(Rect2(0, 0, 74, 74), {"dir": 0, "grade": "jump", "caution": true}, 0.85, tint)
+	var bg_col := hud._tri_colors[0]
+	if not bg_col.is_equal_approx(Color(tint, 0.85)):
+		errors.append("brake_alert fill tint was not applied to jump box: got %s" % bg_col)
+	var saw_left_tab := false
+	for p in hud._tri_points:
+		if p.x < -5.0:
+			saw_left_tab = true
+			break
+	if not saw_left_tab:
+		errors.append("caution=true on straight jump note did not emit the left red '!' tab")
+	hud.free()
 
 ## Braking-distance lead time, distance countdown, BRAKE cue gating, and early hypercar callouts on Goliath.
 func _braking_cues(errors: Array[String]) -> void:

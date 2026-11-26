@@ -1404,7 +1404,8 @@ func _draw_clock() -> void:
 # ---------------- pace note (top centre) ----------------
 ## The co-driver's calls, as CMR 2.0 shows them: an orange box per note called and not yet driven, its
 ## black arrow drawn for the grade (a gentle bend for flat, an elbow for square, a U for a hairpin, a hump
-## for a crest) with a red "!" for a caution; the call written underneath, or the corner's name between notes.
+## for a crest, a ramp and launch arc for a jump, funnel rails for narrows, a checkered banner for finish)
+## with a red "!" for a caution; the call written underneath, or the corner's name between notes.
 ## Player's observed deceleration (m/s², >= 0) from actual speed change across sim ticks and body ax_f.
 ## Idempotent when queried multiple times within the same simulation timestamp.
 func _player_decel(p: RaceCar, spd: float) -> float:
@@ -1514,8 +1515,23 @@ func _pacenote_key() -> Array:
 const NOTE_ARROW := {"flat": [22.0, 0.9], "fast": [38.0, 0.6], "easy": [58.0, 0.42], "medium": [80.0, 0.3],
 	"tight": [110.0, 0.2], "square": [90.0, 0.06], "hairpin": [180.0, 0.17]}
 
-## One pace-note box: the arrow for the note's grade and direction inside an orange square (shifting to red
-## when braking is due), into the triangle list.
+## Which icon a pace-note box draws: "turn" for bends, or one of the straight-call symbols
+## ("jump", "narrows", "finish", falling back to "crest" for crests and any other straight grade).
+static func note_icon_kind(note: Dictionary) -> String:
+	if int(note.get("dir", 0)) != 0:
+		return "turn"
+	match String(note.get("grade", "")):
+		"jump":
+			return "jump"
+		"narrows":
+			return "narrows"
+		"finish":
+			return "finish"
+		_:
+			return "crest"
+
+## One pace-note box: the arrow or straight-call symbol for the note's grade and direction inside an orange
+## square (shifting to red when braking is due), into the triangle list.
 func _draw_note_box(box: Rect2, note: Dictionary, alpha: float, fill_col := Color(-1, -1, -1)) -> void:
 	var bg := YELLOW if fill_col.r < 0.0 else fill_col
 	_tri_rect(box, Color(bg, alpha))
@@ -1523,22 +1539,18 @@ func _draw_note_box(box: Rect2, note: Dictionary, alpha: float, fill_col := Colo
 	var ink := Color(0, 0, 0, alpha)
 	var S := box.size.x
 	var width := S * 0.08
-	var pts := PackedVector2Array()
-	if note.dir == 0:
-		# crest: a hump with the road running straight over it
-		for k in 13:
-			var t := k / 12.0
-			pts.append(Vector2(lerpf(-0.36, 0.36, t), 0.12 - 0.24 * sin(PI * t)))
-		_note_line(box, pts, width * 0.8, ink, false)
-		pts = PackedVector2Array([Vector2(0, 0.36), Vector2(0, -0.3)])
-		_note_line(box, pts, width, ink, true)
+	var kind := note_icon_kind(note)
+	if kind != "turn":
+		_draw_straight_icon(box, kind, width, ink)
 	else:
-		var spec: Array = NOTE_ARROW.get(note.grade, [60.0, 0.4])
+		var pts := PackedVector2Array()
+		var grade := String(note.get("grade", ""))
+		var spec: Array = NOTE_ARROW.get(grade, [60.0, 0.4])
 		var turn := deg_to_rad(spec[0])
 		var r: float = spec[1]
-		var side := float(note.dir)
+		var side := float(note.get("dir", 1))
 		# a stem up from the bottom, the bend, then a short run out of it to the head
-		var stem := 0.34 if note.grade != "hairpin" else 0.42
+		var stem := 0.34 if grade != "hairpin" else 0.42
 		var p := Vector2(0, 0)
 		pts.append(p)
 		p += Vector2(0, -stem)
@@ -1549,9 +1561,9 @@ func _draw_note_box(box: Rect2, note: Dictionary, alpha: float, fill_col := Colo
 			var a := turn * k / segs
 			pts.append(centre + Vector2(-side * r * cos(a), -r * sin(a)))
 		var heading := Vector2(side * sin(turn), -cos(turn))
-		pts.append(pts[-1] + heading * (0.16 if note.grade != "hairpin" else 0.1))
+		pts.append(pts[-1] + heading * (0.16 if grade != "hairpin" else 0.1))
 		_note_line(box, pts, width, ink, true)
-	if note.caution:
+	if bool(note.get("caution", false)):
 		# a red tab with a white "!" on the box's outer top corner
 		var tab := Rect2(box.position + Vector2(-S * 0.26, 0), Vector2(S * 0.22, S * 0.46))
 		_tri_rect(tab, Color(RED, alpha))
@@ -1560,6 +1572,79 @@ func _draw_note_box(box: Rect2, note: Dictionary, alpha: float, fill_col := Colo
 		var bx := tab.get_center().x - S * 0.035
 		_tri_rect(Rect2(bx, tab.position.y + S * 0.07, S * 0.07, S * 0.2), bang)
 		_tri_rect(Rect2(bx, tab.position.y + S * 0.31, S * 0.07, S * 0.07), bang)
+
+## Draws a straight-call symbol ("crest", "jump", "narrows", "finish") strictly inside box's inner margin.
+func _draw_straight_icon(box: Rect2, kind: String, width: float, ink: Color) -> void:
+	var S := box.size.x
+	var o := box.position
+	match kind:
+		"jump":
+			# rising launch ramp, clear air gap, landing pad, and parabolic launch arc arrow overhead
+			var r0 := o + Vector2(0.13, 0.82) * S
+			var r1 := o + Vector2(0.44, 0.55) * S
+			var r2 := o + Vector2(0.44, 0.82) * S
+			_tri_quad(r0, r1, r2, r0, ink, ink, ink, ink)
+			_tri_rect(Rect2(o + Vector2(0.62, 0.74) * S, Vector2(0.25, 0.08) * S), ink)
+			var arc := PackedVector2Array()
+			for k in 13:
+				var t := k / 12.0
+				var u := lerpf(0.20, 0.75, t)
+				var v := (1.0 - t) * (1.0 - t) * 0.52 + 2.0 * (1.0 - t) * t * 0.07 + t * t * 0.49
+				arc.append(o + Vector2(u, v) * S)
+			var tip := arc[-1]
+			var dir := (tip - arc[-2]).normalized()
+			var w := width * 0.95
+			arc[-1] = tip - dir * w * 0.7
+			_tri_strip(arc, w, ink)
+			var nrm := Vector2(-dir.y, dir.x)
+			var hs := w * 1.55
+			var point := tip + dir * hs * 0.55
+			_tri_quad(point, tip - dir * hs * 0.9 + nrm * hs, tip - dir * hs * 0.9 - nrm * hs, point, ink, ink, ink, ink)
+		"narrows":
+			# symmetric road-narrows funnel rails pinching inward, with a central upward chevron in the entry
+			var left := PackedVector2Array([
+				o + Vector2(0.19, 0.85) * S, o + Vector2(0.19, 0.60) * S,
+				o + Vector2(0.36, 0.38) * S, o + Vector2(0.36, 0.15) * S])
+			var right := PackedVector2Array([
+				o + Vector2(0.81, 0.85) * S, o + Vector2(0.81, 0.60) * S,
+				o + Vector2(0.64, 0.38) * S, o + Vector2(0.64, 0.15) * S])
+			_tri_strip(left, width * 0.95, ink)
+			_tri_strip(right, width * 0.95, ink)
+			var chev := PackedVector2Array([
+				o + Vector2(0.39, 0.74) * S, o + Vector2(0.50, 0.58) * S, o + Vector2(0.61, 0.74) * S])
+			_tri_strip(chev, width * 0.72, ink)
+		"finish":
+			# 5x3 checkered finish banner with a crisp outer frame and twin vertical finish posts
+			var cols := 5
+			var rows := 3
+			var cell := 0.68 / float(cols) * S
+			var x0 := o.x + 0.16 * S
+			var y0 := o.y + 0.17 * S
+			var bw := cell * float(cols)
+			var bh := cell * float(rows)
+			for r in rows:
+				for c in cols:
+					if (r + c) % 2 == 0:
+						_tri_rect(Rect2(x0 + c * cell, y0 + r * cell, cell, cell), ink)
+			var t := S * 0.032
+			_tri_rect(Rect2(x0 - t, y0 - t, bw + 2.0 * t, t), ink)
+			_tri_rect(Rect2(x0 - t, y0 + bh, bw + 2.0 * t, t), ink)
+			_tri_rect(Rect2(x0 - t, y0, t, bh), ink)
+			_tri_rect(Rect2(x0 + bw, y0, t, bh), ink)
+			var pw := S * 0.062
+			var post_y := y0 + bh + t
+			var post_h := o.y + 0.86 * S - post_y
+			_tri_rect(Rect2(x0 - t, post_y, pw, post_h), ink)
+			_tri_rect(Rect2(x0 + bw + t - pw, post_y, pw, post_h), ink)
+		_:
+			# crest: a hump with the road running straight over it
+			var pts := PackedVector2Array()
+			for k in 13:
+				var t := k / 12.0
+				pts.append(Vector2(lerpf(-0.36, 0.36, t), 0.12 - 0.24 * sin(PI * t)))
+			_note_line(box, pts, width * 0.8, ink, false)
+			pts = PackedVector2Array([Vector2(0, 0.36), Vector2(0, -0.3)])
+			_note_line(box, pts, width, ink, true)
 
 ## A note shape given in box-relative units (centred on the box, fitted inside its margin) into the triangle
 ## list, with an arrowhead on the last point when head.

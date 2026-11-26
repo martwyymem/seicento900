@@ -42,7 +42,10 @@ static func configure(st: RaceSettings, rolling := false) -> void:
 	st.stage_to = 0.0
 	st.starting_tyre = "W" if st.weather in ["wet", "snow", "hail"] else "S"
 
-var race: Race = null
+var _race_id := 0
+var race: Race:
+	get: return instance_from_id(_race_id) as Race if _race_id else null
+	set(v): _race_id = v.get_instance_id() if v else 0
 var L := 1.0
 var laps: Array = [] ## [{n, time, sectors: [s1, s2, s3] (null where not timed), valid, colors}]
 var sectors_now: Array = [] ## the sectors completed on this lap

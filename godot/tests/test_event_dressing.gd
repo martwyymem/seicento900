@@ -311,6 +311,7 @@ func _cap(map: TownMap, home: Vector2, errors: Array[String]) -> void:
 		errors.append("eight stages put %d spectators up (cap %d)" % [d.people.size(), EventDressing.MAX_SPECTATORS])
 	if d.people.size() < 40:
 		errors.append("eight stages put only %d spectators up" % d.people.size())
+	live.abandon()
 	d.clear()
 	_gone(d, "the cap check", errors)
 	d.free()

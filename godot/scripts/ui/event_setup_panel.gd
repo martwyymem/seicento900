@@ -356,7 +356,6 @@ func refresh_info(new_info: Dictionary) -> void:
 	info = new_info.duplicate(true)
 	_apply_event_art_and_titles()
 	_sync_from_profile()
-	_rebuild_grid_view()
 	_layout()
 
 func _accent() -> Color:
@@ -394,7 +393,6 @@ func _build() -> void:
 	_build_settings_page(accent)
 	_build_grid_page(accent)
 	_apply_event_art_and_titles()
-	_rebuild_grid_view()
 
 func _build_hub_page(accent: Color) -> void:
 	hub_page = VBoxContainer.new()
@@ -1239,24 +1237,44 @@ func _apply_event_art_and_titles() -> void:
 		var adv := String(info.get("class_advice", ""))
 		_start_sub.text = "%s  ·  %s" % [car_name, adv] if adv != "" else car_name
 
-## Returns the rival entries for an `opp`-opponent field in qualifying order (quali descending, matching Race.build_field).
-static func sorted_grid_rivals(opp: int, car_key: String, fclasses: PackedStringArray) -> Array[Dictionary]:
+## Effective Race.DIFFICULTY row (skill, spread, ...) for an event descriptor at a given rival ladder step.
+## Matches Campaign.configure_stage() -> Race.build_field() and LiveEvents.begin() -> EventField -> Race.build_field().
+static func effective_diff_params(event_info: Dictionary, rival_step := -1) -> Dictionary:
+	var step := int(DifficultyProfile.clean(DifficultyProfile.current).step) if rival_step < 0 else rival_step
+	var base_diff := String(event_info.get("base_difficulty", "medium"))
+	var extra := float(event_info.get("level_shift", 0.0))
+	if String(event_info.get("kind", "stage")) in ["live", "mission"]:
+		if not (base_diff in ["easy", "medium", "hard"]):
+			base_diff = "medium"
+		extra = 0.0
+	var resolved := Campaign.resolve_level(base_diff, extra, step)
+	return DifficultyProfile.race_params(String(resolved.difficulty), float(resolved.shift))
+
+## Returns the rival entries for an `opp`-opponent field in expected qualifying order
+## (deterministic Race.expected_quali_score descending, tie-breaking by roster index like Race.build_field).
+## `diff` is a DifficultyProfile.race_params() row; omitted/empty defaults to Race.DIFFICULTY.medium.
+static func sorted_grid_rivals(opp: int, car_key: String, fclasses: PackedStringArray, diff: Dictionary = {}) -> Array[Dictionary]:
+	var params: Dictionary = Race.DIFFICULTY.medium if diff.is_empty() else diff
 	var list: Array[Dictionary] = []
 	for i in maxi(opp, 0):
 		var who: Dictionary = Drivers.ROSTER[i % Drivers.ROSTER.size()]
 		var ckey := String(fclasses[i]) if i < fclasses.size() and String(fclasses[i]) != "" else car_key
+		var pace := float(who.get("pace", 0.0))
+		var quali := float(who.get("quali", 0.0))
+		var score := Race.expected_quali_score(who, params)
 		list.append({
 			"name": String(who.name),
-			"quali": float(who.get("quali", 0.0)),
-			"pace": float(who.get("pace", 0.0)),
+			"pace": pace,
+			"quali": quali,
+			"quali_score": score,
 			"order": i,
 			"car_key": ckey,
 		})
 	list.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
-		var qa := float(a.quali)
-		var qb := float(b.quali)
-		if not is_equal_approx(qa, qb):
-			return qa > qb
+		var sa := float(a.quali_score)
+		var sb := float(b.quali_score)
+		if sa != sb:
+			return sa > sb
 		return int(a.order) < int(b.order)
 	)
 	return list
@@ -1265,8 +1283,10 @@ func _rebuild_grid_view() -> void:
 	if _grid_rows_box == null or _grid_brief_box == null:
 		return
 	for ch in _grid_rows_box.get_children():
+		_grid_rows_box.remove_child(ch)
 		ch.queue_free()
 	for ch in _grid_brief_box.get_children():
+		_grid_brief_box.remove_child(ch)
 		ch.queue_free()
 
 	var opp := int(info.get("opponents", 0))
@@ -1282,7 +1302,7 @@ func _rebuild_grid_view() -> void:
 		var total := opp + 1
 		var p_slot := clampi(int(info.get("grid_slot", total)), 1, total)
 		var fclasses: PackedStringArray = info.get("field_classes", PackedStringArray()) as PackedStringArray
-		var rivals_sorted := sorted_grid_rivals(opp, car_key, fclasses)
+		var rivals_sorted := sorted_grid_rivals(opp, car_key, fclasses, effective_diff_params(info))
 		var rival_idx := 0
 		for slot in range(1, total + 1):
 			var is_player := slot == p_slot
@@ -1380,6 +1400,7 @@ func _sync_from_profile() -> void:
 	_refresh_aids_toggle(p)
 	_refresh_tile_summaries(p)
 	_refresh_header(p)
+	_rebuild_grid_view()
 
 func _refresh_tile_summaries(p: Dictionary) -> void:
 	if _diff_sub != null:

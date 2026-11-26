@@ -250,6 +250,8 @@ static func release(tree: SceneTree) -> void:
 	SURROUNDINGS._tree_proxies.clear()
 	SURROUNDINGS._tree_proxy_material = null
 	SURROUNDINGS._landmark_meshes.clear()
+	SURROUNDINGS._hazard_stripe_texture = null
+	SURROUNDINGS._no_entry_texture = null
 	FURNITURE._meshes.clear()
 	preload("res://scripts/ui/roadside_props.gd")._meshes.clear()
 	preload("res://scripts/ui/stage_dressing.gd")._spectator_meshes.clear()
@@ -259,11 +261,39 @@ static func release(tree: SceneTree) -> void:
 	CAR_VISUAL._driver_cache.clear()
 	WORLD._noise.clear()
 	WORLD._trackside.clear()
+	WORLD._pool_texture = null
 	CmrStyle._fonts.clear()
+	CmrStyle._faces.clear()
+	CmrStyle._theme = null
+	HudLayout._italic_cache.clear()
+	HudLayout._italic_skin = ""
+	HudLayout._saira_face = null
+	HudLayout._radial_glow_tex = null
+	FxParticles.clear_pools()
+	LensFlare._textures.clear()
+	WorldAudio._streams.clear()
+	var prop_detail := preload("res://scripts/ui/prop_detail.gd")
+	prop_detail._noise = null
+	prop_detail._cache.clear()
+	prop_detail._materials.clear()
+	SurfaceTextures._micro = null
+	SurfaceTextures._macro = null
+	preload("res://scripts/ui/menu_track_art.gd")._envs.clear()
+	CoDriver._cache.clear()
 	Race._track_cache.clear()
 	Race._class_models.clear()
 	preload("res://scripts/world/map_missions.gd")._tracks.clear()
 	TownMap._cache.clear()
+	TownMap._pot_texture = null
+	TownBuilder._lens_mats.clear()
+	Traffic._palettes.clear()
+	Traffic._tyre_mesh = null
+	Traffic._brake_mat = null
+	Traffic._blink_mesh = null
+	LapRecords._store = null
+	LapRecords._memory_ghosts.clear()
 	Brain._store = null
+	# Give the audio driver thread one mix cycle to drop playbacks stopped by freed players.
+	OS.delay_msec(60)
 	await tree.process_frame
 	await tree.process_frame

@@ -1707,12 +1707,12 @@ func _make_emitter(kind: String) -> GPUParticles3D:
 	var sh := _shared_resources()
 	var spec: Dictionary = FX_KINDS[kind]
 	var p := GPUParticles3D.new()
-	p.name = "Fx_" + kind
 	p.amount = spec.amount
 	p.lifetime = spec.life
 	p.randomness = 0.3
 	p.local_coords = false # puffs stay where they were thrown while the car drives on
 	p.process_material = sh.fx[kind]
+	p.name = "Fx_" + kind
 	p.draw_pass_1 = sh.puff
 	p.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	p.visibility_aabb = AABB(Vector3(-30, -3, -30), Vector3(60, 14, 90))

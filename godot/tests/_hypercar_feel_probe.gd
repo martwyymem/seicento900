@@ -66,7 +66,10 @@ class Rig:
 			env.tc_on = assists == "full"
 			env.esc_on = assists == "full"
 			env.drift_assist = Race.DRIFT_ASSIST_FULL if assists == "full" else (Race.DRIFT_ASSIST_ABS if assists == "abs" else 0.0)
-			env.surface = func(_x: float, y: float) -> int: return Physics.SURF_GRASS if y > grass_y else surf
+			env.surface = _surface
+
+	func _surface(_x: float, y: float) -> int:
+		return Physics.SURF_GRASS if y > grass_y else surf
 
 	func set_grass(y: float) -> void:
 		grass_y = y
