@@ -38,7 +38,7 @@ Everything from the original Pillars 1–9, Phases 0–4 core roadmap, and `0.5.
 
 ## Active Now — Post-0.6.1 Backlog
 
-**Release finalization:** `0.6.1` is committed locally; rerun the full clean-HEAD release gate, then tag, push, and publish the Windows/macOS release artifacts.
+**Release finalization:** [x] Clean-HEAD gate passed on `1fa9b6f`: 88 regression suites, 2 QA suites, parity (`191,146` values; zero drift), Windows export, macOS export, and macOS smoke launch. [ ] Package the macOS app, then tag, push, and publish both artifacts as `0.6.1`.
 
 **Open follow-ups & backlog (carried from `v0.5.6`–`v0.6.1`):**
 - [ ] **Human playtest (top priority before more balance work — all council delegates):** real gamepad, the 16-stage campaign, mixed-class rival ladder, `EventField` open-world racing, gated live events, 0.6.1 shader & visual fixes eye-check, and in-game Logic Pro soundtrack/radio balance, by hand (see queue below).
