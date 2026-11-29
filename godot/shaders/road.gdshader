@@ -303,15 +303,28 @@ void fragment() {
 	col *= 1.0 - crack * 0.55;
 	col += vec3(0.035, 0.035, 0.038) * glint * (1.0 - w);
 
-	// wet: standing water pools in the dips
+	// Subtle kerb/verge edge ambient darkening (contact shadow where asphalt meets barrier/kerb, keeping the white edge line crisp)
+	float verge_ao = smoothstep(half_width - 0.55, half_width, abs(d));
+	col *= 1.0 - 0.22 * verge_ao * (1.0 - edge_line * 0.85) * (1.0 - snow * 0.6);
+
+	// wet: standing water pools in the dips, with a crisp capillary damp-darkening halo around puddle rims
 	float pool_noise = broad * 0.7 + mid * 0.3;
-	float puddle = smoothstep(0.62, 0.76, pool_noise + (w - 0.7) * 0.7 - edge * 0.05) * step(0.3, w);
+	float pool_val = pool_noise + (w - 0.7) * 0.7 - edge * 0.05;
+	float puddle = smoothstep(0.62, 0.76, pool_val) * step(0.3, w);
+	float puddle_rim = smoothstep(0.50, 0.64, pool_val) * (1.0 - puddle) * smoothstep(0.25, 0.45, w) * (1.0 - snow * 0.8);
 	col *= mix(1.0, 0.52, w);
+	col *= 1.0 - 0.16 * puddle_rim;
 	col = mix(col, col * 0.8, puddle);
 	// a wet sheen, not a mirror: by day the sky would wash the whole road out; after dark the film turns slightly
 	// glossier so lamps reflect cleanly, while keeping roughness high enough that spots do not blow puddles to white
 	rough = mix(rough, mix(0.3, 0.24, night), w);
 	rough = mix(rough, mix(0.1, 0.13, night), puddle);
+	// subtle grazing-angle Fresnel sky/wet-sheen lift on wet roads (uses smooth geometric NORMAL so zero aggregate glitter)
+	float ndv = clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0);
+	float wet_fres = pow(1.0 - ndv, 4.0);
+	float sheen_w = smoothstep(0.25, 0.75, w) * (1.0 - snow * 0.85) * (1.0 - unp * 0.6);
+	vec3 sheen_tint = mix(vec3(0.14, 0.17, 0.21), vec3(0.03, 0.045, 0.07), night);
+	col += sheen_tint * wet_fres * sheen_w * (0.55 + 0.45 * puddle) * 0.52;
 	vec3 flat_n = vec3(0.5, 0.5, 1.0);
 	nmap = mix(nmap, flat_n, w * 0.55 + puddle * 0.45);
 	if (rain > 0.02 && puddle > 0.0) {
@@ -338,7 +351,7 @@ void fragment() {
 	ALBEDO = col;
 	ROUGHNESS = clamp(rough, 0.02, 1.0);
 	METALLIC = 0.0;
-	SPECULAR = mix(0.35, mix(0.42, 0.38, night), w) + spark * 0.35;
+	SPECULAR = mix(0.35, mix(0.42, 0.38, night), w) + wet_fres * sheen_w * 0.10 * (1.0 - night * 0.75) + spark * 0.35;
 	NORMAL_MAP = nmap;
 	NORMAL_MAP_DEPTH = use_textures ? 1.0 : 0.6;
 }

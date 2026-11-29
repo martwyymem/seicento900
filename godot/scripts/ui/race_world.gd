@@ -132,6 +132,7 @@ var assets: RefCounted ## world_assets.gd, shared by every track
 ## Materials that follow the weather ("wet"/"rain") or nightfall ("night") uniforms.
 var _wet_materials: Array[ShaderMaterial] = []
 var _night_materials: Array[ShaderMaterial] = []
+var _water_materials: Array[ShaderMaterial] = []
 var _sky_textures := {} ## sky uniform -> path currently bound
 ## The circuit's real surroundings from OpenStreetMap (surroundings.gd), or null where there is no data
 var surroundings: RefCounted
@@ -386,6 +387,7 @@ func set_track(value: Track) -> void:
 	_tv_warm_next = 0
 	_wet_materials.clear()
 	_night_materials.clear()
+	_water_materials.clear()
 	_lamp_pos.clear()
 	_lamp_color.clear()
 	_lamp_energy.clear()
@@ -690,6 +692,16 @@ func _update_atmosphere(hour: float, wet: float, rain: float, snow: float = 0.0,
 		m.set_shader_parameter("night", night)
 	for m in _night_materials:
 		m.set_shader_parameter("night", night)
+	if not _water_materials.is_empty():
+		var water_sun_dir := _sky_dir(deg_to_rad(light_deg), az)
+		var water_sun_col := SUN_DAY.lerp(SUN_GOLDEN, golden * 0.6).lerp(DUSK_GLOW, glow * 0.7)
+		var water_sun_pow := clampf(sun.light_energy * 0.55, 0.0, 1.4)
+		for m in _water_materials:
+			m.set_shader_parameter("sky_top", top)
+			m.set_shader_parameter("sky_horizon", horizon)
+			m.set_shader_parameter("sun_dir", water_sun_dir)
+			m.set_shader_parameter("sun_color", water_sun_col)
+			m.set_shader_parameter("sun_power", water_sun_pow)
 	_lamp_on = smoothstep(0.08, 0.55, night)
 	if _lamp_material:
 		_lamp_material.emission_energy_multiplier = 7.0 * _lamp_on
@@ -4301,6 +4313,9 @@ func _build_monaco_harbor(_extent: float) -> void:
 	var water_mat := ShaderMaterial.new()
 	water_mat.shader = WATER_SHADER
 	water_mat.set_shader_parameter("ripples", noise_texture("ripples"))
+	water_mat.set_shader_parameter("size", water_mesh.size)
+	_wet_materials.append(water_mat)
+	_water_materials.append(water_mat)
 	water.material_override = water_mat
 	water.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	track_root.add_child(water)

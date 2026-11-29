@@ -99,29 +99,34 @@ float brick_mortar(vec2 uv, vec2 fw) {
 	return max(lines(uv.y, 0.075, 0.012, fw.y), lines(bx, 0.25, 0.012, fw.x));
 }
 
-// Window light after dark: mostly warm, some white, a few the blue of a television (linear, before the energy).
-vec3 lamp_colour(float h) {
-	if (h < 0.55) {
-		return vec3(1.0, 0.6, 0.27);
-	} else if (h < 0.8) {
-		return vec3(1.0, 0.82, 0.55);
-	} else if (h < 0.92) {
-		return vec3(0.85, 0.92, 1.0);
+// Window light after dark: rich warm/cool room palette — deep bedside amber, warm household tungsten,
+// neutral kitchen/study, cool LED/fluorescent, soft TV blue-cyan, and occasional rose-apricot shade (linear).
+vec3 lamp_colour(float h, float v) {
+	if (h < 0.28) {
+		return mix(vec3(1.0, 0.48, 0.18), vec3(1.0, 0.62, 0.28), v);
+	} else if (h < 0.56) {
+		return mix(vec3(1.0, 0.70, 0.36), vec3(1.0, 0.82, 0.54), v);
+	} else if (h < 0.74) {
+		return mix(vec3(0.98, 0.88, 0.70), vec3(0.92, 0.92, 0.84), v);
+	} else if (h < 0.88) {
+		return mix(vec3(0.76, 0.88, 1.0), vec3(0.66, 0.92, 0.95), v);
+	} else if (h < 0.95) {
+		return mix(vec3(0.34, 0.54, 1.0), vec3(0.42, 0.70, 0.96), v);
 	}
-	return vec3(0.35, 0.5, 1.0);
+	return mix(vec3(1.0, 0.56, 0.36), vec3(0.96, 0.68, 0.46), v);
 }
 
 // Glass in a recess: a sky reflection fading up the pane, reveals that shade the top and the sunny-side jamb, a roller
 // blind or a curtain behind some, a mullion, and after dark a lit room (its own colour and brightness) or a dark one.
 // `ww`, `wh` and `sill` are the window's size on the wall; its position in the pane comes from the bay and storey.
-vec3 glass(vec3 w, vec2 uv, float storey, float bay, float ww, float wh, float sill, float first, out vec3 glow, float lit_share) {
+vec3 glass(vec3 w, vec2 uv, float storey, float bay, float ww, float wh, float sill, float first, out vec3 glow, float lit_share, float grazing) {
 	float hw = ww / bay * 0.5;
 	float lx = (fract(uv.x / bay) - (0.5 - hw)) / (2.0 * hw);
 	float ly = (fract((uv.y - first) / storey) - sill / storey) / (wh / storey);
-	// the glass: what it mirrors (a bright sky above, dark ground below) over a dim room
-	float refl = 0.55 + 0.45 * fract(w.y * 53.7); // some panes are tilted open or cleaner than others
+	// the glass: what it mirrors (a bright sky above, dark ground below) over a dim room, lifted gently at grazing angles
+	float refl = (0.55 + 0.45 * fract(w.y * 53.7)) * mix(0.88, 1.18, grazing);
 	vec3 sky = mix(vec3(0.22, 0.3, 0.4), vec3(0.62, 0.74, 0.9), smoothstep(0.0, 1.0, ly)) * refl;
-	vec3 g = mix(glass_color * 0.35, sky, 0.5 + 0.2 * w.y);
+	vec3 g = mix(glass_color * 0.35, sky, clamp(0.5 + 0.2 * w.y + 0.14 * grazing, 0.0, 0.92));
 	// a roller blind or a curtain, more in the upper part of the pane
 	float blind_h = 0.2 + 0.7 * fract(w.y * 9.31);
 	float blind = step(0.62, fract(w.y * 13.7)) * step(1.0 - blind_h, ly);
@@ -131,18 +136,21 @@ vec3 glass(vec3 w, vec2 uv, float storey, float bay, float ww, float wh, float s
 	float side = min(lx, 1.0 - lx);
 	g = mix(g, cloth * 0.32, curtain * smoothstep(0.32, 0.12, side) * 0.8);
 	// the reveal: shadow under the lintel, on the jamb, light on the sill
-	float rev = smoothstep(0.88, 1.0, ly) * 0.55 + smoothstep(0.1, 0.0, lx) * 0.45 + smoothstep(0.0, 0.1, 0.05 - ly) * 0.0;
+	float rev = smoothstep(0.86, 1.0, ly) * 0.58 + smoothstep(0.11, 0.0, lx) * 0.45;
 	g *= 1.0 - rev;
 	g += vec3(0.14, 0.14, 0.13) * smoothstep(0.14, 0.0, ly) * 0.4;
 	// the mullion splitting the pane in two
 	float mull = 1.0 - smoothstep(0.03, 0.05, abs(fract(uv.x / bay) - 0.5) * bay);
 	g = mix(g, frame_color, mull);
-	// a lit room
+	// a lit room with per-room warm/cool hue variation and soft ceiling-to-wall interior colour gradient
 	float on = step(w.y, lit_share) * night;
-	float hue = fract(w.y * 71.3);
-	float strength = 0.5 + 0.6 * fract(w.y * 23.9); // up to ~1.1: warm and coloured under the night exposure, not clipped white
-	vec3 lamp = lamp_colour(hue) * strength;
-	float room = 0.65 + 0.35 * smoothstep(0.0, 0.7, ly) * (1.0 - 0.5 * abs(lx - 0.5)); // brighter near the ceiling light, dimmer at the jambs
+	float hue = fract(w.y * 71.3 + v_seed * 1.9);
+	float tint_v = fract(w.y * 41.7);
+	float strength = 0.48 + 0.60 * fract(w.y * 23.9); // up to ~1.08: rich and coloured under night exposure, never clipped white
+	vec3 lamp_hi = lamp_colour(hue, tint_v);
+	vec3 lamp_lo = mix(lamp_hi * vec3(0.95, 0.82, 0.72), lamp_hi * (0.55 + 0.55 * cloth), 0.35);
+	vec3 lamp = mix(lamp_lo, lamp_hi, smoothstep(0.12, 0.82, ly)) * strength;
+	float room = 0.64 + 0.36 * smoothstep(0.0, 0.72, ly) * (1.0 - 0.5 * abs(lx - 0.5)); // brighter near ceiling fixture, dimmer at jambs
 	lamp *= room * (1.0 - 0.65 * blind) * (1.0 - 0.45 * curtain * smoothstep(0.32, 0.12, side));
 	glow = lamp * on * (1.0 - mull) * (1.0 - rev * 0.6);
 	return g;
@@ -159,6 +167,7 @@ void fragment() {
 	float metal = 0.0;
 	vec3 glow = vec3(0.0);
 	bool is_window = false;
+	float grazing = pow(1.0 - clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0), 3.0);
 	int kind = int(v_kind + 0.5);
 	float pick = fract(v_seed * 17.31);
 	// bare red brick: a fifth of houses, a third of farms, most churches, half the halls (the mine buildings)
@@ -177,8 +186,9 @@ void fragment() {
 			// UV is metres across and up the slope, so the 1.5 m texture's 5 courses of 0.3 m run eave to ridge
 			vec4 rt = texture(tex_roof, uv / TEX_M + vec2(fract(v_seed * 5.3), 0.0));
 			col *= 0.45 + 1.1 * rt.r * (0.85 + 0.3 * rt.b);
-			// moss and soot gathered in patches
+			// moss and soot gathered in patches, plus subtle gutter/eave weathering at the bottom of the slope
 			col = mix(col, vec3(0.06, 0.07, 0.04), smoothstep(0.35, 0.9, rt.g * 0.6 + g2 * 0.5) * 0.35);
+			col *= 1.0 - 0.10 * (1.0 - smoothstep(0.0, 0.75, uv.y));
 		} else {
 			float seam = lines(uv.x + uv.y * 0.02, 1.0, 0.05, fw.x);
 			col *= (0.78 + 0.3 * texture(grain, world_pos.xz * 0.05).r) * (1.0 - 0.12 * seam);
@@ -198,7 +208,8 @@ void fragment() {
 			is_window = w.z < 0.5;
 			col = mix(glass_color, frame_color * 0.6, w.z);
 			rough = 0.15;
-			glow = vec3(1.0, 0.92, 0.75) * step(w.y, 0.45) * night * 1.2 * (1.0 - w.z);
+			vec3 hall_l = mix(vec3(1.0, 0.78, 0.46), vec3(0.74, 0.90, 0.98), step(0.58, fract(w.y * 19.3 + v_seed)));
+			glow = hall_l * (0.85 + 0.35 * fract(w.y * 37.1)) * step(w.y, 0.45) * night * (1.0 - w.z);
 		}
 		float door_x = fract(uv.x / 18.0 + v_seed);
 		if (uv.y < 4.2 && door_x > 0.35 && door_x < 0.6) {
@@ -214,7 +225,8 @@ void fragment() {
 			float pane = max(lines(uv.x, 0.5, 0.05, fw.x), lines(uv.y, 0.6, 0.05, fw.y));
 			col = mix(glass_color * (0.7 + 0.4 * w.y), frame_color * 0.35, max(w.z, pane));
 			rough = 0.2;
-			glow = vec3(1.0, 0.9, 0.7) * step(w.y, 0.3) * night * 1.2 * (1.0 - w.z);
+			vec3 brick_l = mix(vec3(1.0, 0.74, 0.40), vec3(0.76, 0.88, 0.98), step(0.65, fract(w.y * 23.7 + v_seed)));
+			glow = brick_l * (0.85 + 0.35 * fract(w.y * 43.1)) * step(w.y, 0.3) * night * (1.0 - w.z);
 		}
 	} else if (kind == 3) {
 		if (pick < 0.45) {
@@ -265,7 +277,8 @@ void fragment() {
 			float stair = step(abs(fract(uv.x / (bay * 7.0) + v_seed) - 0.5) * bay * 7.0, 0.5) * step(1.5, uv.y);
 			if (stair > 0.5) {
 				col = vec3(0.45, 0.5, 0.5) * (0.8 + 0.2 * max(lines(uv.x, 0.2, 0.03, fw.x), lines(uv.y, 0.2, 0.03, fw.y)));
-				glow = vec3(1.0, 0.9, 0.7) * night * 0.18 * step(0.4, fract(v_seed * 6.1));
+				vec3 stair_l = mix(vec3(1.0, 0.82, 0.52), vec3(0.74, 0.92, 0.86), step(0.5, fract(v_seed * 11.3)));
+				glow = stair_l * night * 0.18 * step(0.4, fract(v_seed * 6.1));
 				w.x = 0.0;
 			}
 		}
@@ -298,7 +311,7 @@ void fragment() {
 				col = mix(col, vec3(0.9, 0.85, 0.7) * 0.3, step(0.4, uv.y) * step(uv.y, 1.6) * 0.15 * g);
 				// night: a lit interior, each shop in its own light, shelves and a brighter floor
 				float open_ = step(0.3, hash12(vec2(unit, 5.0)));
-				vec3 shop_l = mix(lamp_colour(uh), vec3(1.0, 0.92, 0.78), 0.4);
+				vec3 shop_l = mix(lamp_colour(uh, fract(uh * 17.3)), vec3(1.0, 0.92, 0.78), 0.35);
 				float shelf = 0.75 + 0.25 * step(0.5, fract(uv.y * 2.4 + uh));
 				float up = 0.7 + 0.5 * smoothstep(0.0, 1.0, ly);
 				glow = shop_l * open_ * shelf * up * night * 0.42 * (1.0 - mul); // a lit interior, not a light box
@@ -310,7 +323,7 @@ void fragment() {
 			is_window = w.z < 0.5;
 			bool shutter = kind == 0 && w.y > 0.82;
 			vec3 lit;
-			vec3 pane = glass(w, uv, storey, bay, ww, wh, kind == 5 ? 3.0 : 0.9, first, lit, block ? 0.42 : 0.36);
+			vec3 pane = glass(w, uv, storey, bay, ww, wh, kind == 5 ? 3.0 : 0.9, first, lit, block ? 0.42 : 0.36, grazing);
 			col = shutter ? base * vec3(0.55, 0.62, 0.55) * (1.0 - 0.2 * lines(uv.y, 0.1, 0.02, fw.y)) : mix(pane, frame_color, w.z);
 			rough = shutter ? 0.8 : 0.12;
 			glow = shutter ? vec3(0.0) : lit * (1.0 - w.z);
@@ -334,7 +347,7 @@ void fragment() {
 			if (kind != 1 && fract(v_seed * 3.7) > 0.5 && uv.y > first + storey * 0.9) {
 				float bh = mod(uv.y - first, storey);
 				float lit_edge = 1.0 - smoothstep(0.05, 0.09, abs(bh - 0.05));
-				float shade_b = smoothstep(0.02, 0.0, bh - 0.0) * 0.0 + (1.0 - smoothstep(0.1, 0.3, bh)) * step(0.1, bh);
+				float shade_b = (1.0 - smoothstep(0.1, 0.3, bh)) * step(0.1, bh);
 				col = col * (1.0 + 0.1 * lit_edge * (1.0 - smoothstep(0.1, 0.4, fw.y))) * (1.0 - 0.1 * shade_b * (1.0 - smoothstep(0.1, 0.4, fw.y)));
 			}
 			col = mix(col, col * 1.1 + 0.03, lintel);
@@ -365,7 +378,11 @@ void fragment() {
 		if (!is_window && kind != 3 && kind != 2) {
 			col = mix(col, vec3(0.32, 0.31, 0.29) * (0.85 + 0.3 * g), plinth * 0.85);
 		}
-		col *= mix(0.8, 1.0, smoothstep(-0.2, 0.9, uv.y));
+		// Ground-contact ambient occlusion: tight seam where the wall meets ground/pavement + soft lower-wall grounding
+		float foot_tight = 1.0 - smoothstep(0.0, 0.42, uv.y);
+		float foot_soft = 1.0 - smoothstep(0.0, 1.45, uv.y);
+		float foot_ao = (foot_tight * 0.22 + foot_soft * 0.12) * (is_window ? 0.35 : 1.0) * (1.0 - snow * 0.5);
+		col *= 1.0 - foot_ao;
 		// corner quoins and a cornice, read from the wall's own length and top (see the header)
 		if (!is_window && v_wall_len > 2.0 && (kind == 0 || kind == 4 || kind == 5 || kind == 7) && !brick) {
 			float de = min(uv.x, v_wall_len - uv.x);
@@ -374,12 +391,23 @@ void fragment() {
 			float quoin = (1.0 - smoothstep(qw - 0.01, qw + 0.01, de)) * step(0.55, uv.y) * step(uv.y, max(v_top, 4.0) - 0.4) * step(0.0, de) * (kind == 7 ? step(3.0, uv.y) : 1.0);
 			col = mix(col, mix(vec3(0.62, 0.6, 0.56), col * 1.12, 0.35) * (0.9 + 0.2 * g) * (1.0 - 0.2 * lines(uv.y, 0.3, 0.025, fw.y)), quoin * 0.9);
 		}
-		if (v_top > 2.0 && !is_window && kind != 2 && kind != 3 && kind != 6) {
-			float d = v_top - uv.y;
-			// a lit band at the eave, the shadow it throws just below
-			float band = 1.0 - smoothstep(0.2, 0.24, d);
-			float shade = smoothstep(0.2, 0.26, d) * (1.0 - smoothstep(0.26, 0.55, d));
-			col = col * (1.0 + 0.1 * band) * (1.0 - 0.16 * shade);
+		// Subtle vertical corner-edge crevice darkening so adjoining facades separate crisply
+		if (!is_window && v_wall_len > 2.0) {
+			float corner_d = max(min(uv.x, v_wall_len - uv.x), 0.0);
+			col *= 1.0 - 0.08 * (1.0 - smoothstep(0.0, 0.35, corner_d));
+		}
+		if (v_top > 2.0) {
+			float d_top = max(v_top - uv.y, 0.0);
+			// Soft under-eave / roof-overhang ambient occlusion shading on every facade with a known eave height
+			float eave_reach = (kind == 0 || kind == 4 || kind == 5) ? 1.15 : 0.70;
+			float eave_ao = (1.0 - smoothstep(0.0, eave_reach, d_top)) * (is_window ? 0.45 : 1.0);
+			col *= 1.0 - 0.24 * eave_ao;
+			if (!is_window && kind != 2 && kind != 3 && kind != 6) {
+				// a lit cornice band at the eave, the shadow it throws just below
+				float band = 1.0 - smoothstep(0.18, 0.23, d_top);
+				float shade = smoothstep(0.18, 0.25, d_top) * (1.0 - smoothstep(0.25, 0.62, d_top));
+				col = col * (1.0 + 0.12 * band) * (1.0 - 0.14 * shade);
+			}
 		}
 	}
 	vec3 wn = normalize(world_normal);

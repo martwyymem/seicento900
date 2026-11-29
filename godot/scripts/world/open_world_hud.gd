@@ -1046,14 +1046,68 @@ func _draw_tower() -> void:
 		tower.draw_string(bold if i == 0 or me else font, Vector2(W - 94.0 * s, base), gap, HORIZONTAL_ALIGNMENT_RIGHT, 84.0 * s, maxi(11, roundi(15.0 * s)), gap_col)
 		y += row_h + roundf(3.0 * s)
 
-func notify(title: String, sub: String, color := ORANGE) -> void:
+const _GATE_TAGS := ["NIGHT ONLY", "WET ROADS ONLY", "RAIN ONLY", "FOG ONLY"]
+const _NBSP := "\u00a0"
+
+static func _known_gate_tags() -> Array[String]:
+	var out: Array[String] = []
+	for t in _GATE_TAGS:
+		out.append(t)
+	for vk in LiveEvents.VARIANTS:
+		var vt := String(LiveEvents.VARIANTS[vk].get("tag", ""))
+		if vt != "" and not out.has(vt):
+			out.append(vt)
+	return out
+
+## Binds spaces inside short gate tags ("NIGHT ONLY", "WET ROADS ONLY", "RAIN ONLY", "FOG ONLY") with non-breaking
+## spaces so multi-line labels never split a tag awkwardly across two lines ("NIGHT / ONLY").
+static func keep_tags_unwrapped(text: String) -> String:
+	if text == "":
+		return text
+	var out := text
+	for t in _known_gate_tags():
+		if out.find(t) >= 0:
+			out = out.replace(t, t.replace(" ", _NBSP))
+	return out
+
+## Splits a trailing " · <GATE TAG>" (or bare gate tag) from a notification subtitle so it renders in a dedicated
+## single-line badge pill.
+static func _split_gate_tag(sub: String) -> Array[String]:
+	for t in _known_gate_tags():
+		var suffix := " · " + t
+		if sub.ends_with(suffix):
+			return [sub.substr(0, sub.length() - suffix.length()), t]
+		if sub == t:
+			return ["", t]
+	return [sub, ""]
+
+static func _tag_pill_box(color: Color) -> StyleBoxFlat:
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(color.darkened(0.68), 0.94)
+	sb.border_color = color.lightened(0.25)
+	sb.set_border_width_all(2)
+	sb.set_corner_radius_all(4)
+	sb.content_margin_left = 10.0
+	sb.content_margin_right = 10.0
+	sb.content_margin_top = 2.0
+	sb.content_margin_bottom = 2.0
+	sb.skew = Vector2(0.0 if CmrStyle.skin == "ps1" else -0.09, 0.0)
+	return sb
+
+func notify(title: String, sub: String, color := ORANGE, tag := "") -> void:
 	# the same banner again while it is still up (a key pressed twice, an event reported twice) is not stacked:
 	# the one on screen is kept and its time starts over
-	var key := title + "\n" + sub
+	var key := title + "\n" + sub + ("\n" + tag if tag != "" else "")
 	for b in banners.get_children():
 		if b.get_meta("key", "") == key and not b.is_queued_for_deletion():
 			_hold_banner(b as Control)
 			return
+	var body_sub := sub
+	var pill_tag := tag
+	if pill_tag == "" and body_sub != "":
+		var split := _split_gate_tag(body_sub)
+		body_sub = split[0]
+		pill_tag = split[1]
 	var panel := PanelContainer.new()
 	panel.set_meta("key", key)
 	var sb := HudLayout.neon_box(color, 0.90, 7, -0.11, 12, 22.0, 12.0)
@@ -1062,13 +1116,24 @@ func notify(title: String, sub: String, color := ORANGE) -> void:
 	var col := VBoxContainer.new()
 	col.add_theme_constant_override("separation", 3)
 	panel.add_child(col)
-	var head := _label(title, maxi(18, roundi(26.0 * _ui_s)), Color.WHITE, 900, true)
+	var head := _label(keep_tags_unwrapped(title), maxi(18, roundi(26.0 * _ui_s)), Color.WHITE, 900, true)
 	head.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART # a long name wraps inside the banner column
 	col.add_child(head)
-	if sub != "":
-		var l := _label(sub, maxi(12, roundi(16.0 * _ui_s)), color.lightened(0.38), 800, true)
+	if body_sub != "":
+		var l := _label(keep_tags_unwrapped(body_sub), maxi(12, roundi(16.0 * _ui_s)), color.lightened(0.38), 800, true)
 		l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		col.add_child(l)
+	if pill_tag != "":
+		var pill := PanelContainer.new()
+		pill.name = "TagPill"
+		pill.add_theme_stylebox_override("panel", _tag_pill_box(color))
+		pill.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+		pill.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var tl := _label(pill_tag, maxi(11, roundi(13.0 * _ui_s)), Color.WHITE, 900, true, 2)
+		tl.name = "TagLabel"
+		tl.autowrap_mode = TextServer.AUTOWRAP_OFF
+		pill.add_child(tl)
+		col.add_child(pill)
 	banners.add_child(panel)
 	while banners.get_child_count() > 4:
 		var old := banners.get_child(0)
@@ -1147,6 +1212,14 @@ func _skin_changed() -> void:
 			sb.bg_color = Color(CmrStyle.PLATE, 0.90)
 			sb.skew = Vector2(0.0 if CmrStyle.skin == "ps1" else -0.11, 0.0)
 			sb.shadow_size = 0 if CmrStyle.skin == "ps1" else 12
+		var pill := (b as Control).find_child("TagPill", true, false) as PanelContainer
+		if pill:
+			var psb := pill.get_theme_stylebox("panel") as StyleBoxFlat
+			if psb:
+				psb.skew = Vector2(0.0 if CmrStyle.skin == "ps1" else -0.09, 0.0)
+			var tl := pill.get_node_or_null("TagLabel") as Label
+			if tl:
+				tl.add_theme_font_override("font", HudLayout.italic_font(900))
 	if is_instance_valid(brand_label):
 		brand_label.add_theme_color_override("font_color", HudLayout.neon_primary())
 	if is_instance_valid(level_label):
@@ -1169,12 +1242,12 @@ func _skin_changed() -> void:
 	big_overlay.queue_redraw()
 
 func show_event(sub: String, title: String, body: String, hint: String, color: Color) -> void:
-	card_sub.text = sub
+	card_sub.text = keep_tags_unwrapped(sub)
 	card_sub.add_theme_color_override("font_color", color.lightened(0.25))
 	# _fit_card trims this to what fits above the speedometer; 6 cut a mission's Target and fans lines off at 720p (2026-11-10 QA)
 	card_body.max_lines_visible = 10
 	card_title.text = title
-	card_body.text = body
+	card_body.text = keep_tags_unwrapped(body)
 	card_hint.text = hint
 	var sb := card.get_theme_stylebox("panel") as StyleBoxFlat
 	if sb:

@@ -22,6 +22,7 @@ func run() -> Array:
 	_dry_world_unchanged(map, home, errors)
 	_text_and_rewards(map, home, errors)
 	_stats(map, home, errors)
+	await _hud_tag_wrapping(errors)
 	await _world(map, home, errors)
 	completed = true
 	return errors
@@ -332,3 +333,35 @@ func _world(map: TownMap, home: Vector2, errors: Array[String]) -> void:
 	if ow.builder.beacon_nodes.has("live_%s" % ev.id):
 		errors.append("OpenWorld: the night race's beacon stayed in daylight")
 	ow.queue_free()
+
+## Announcement banners render short gate tags ("NIGHT ONLY", "WET ROADS ONLY", "FOG ONLY", "RAIN ONLY") in a
+## single-line TagPill (never wrapping "NIGHT / ONLY"), and event cards bind spaces inside gate tags.
+func _hud_tag_wrapping(errors: Array[String]) -> void:
+	var tree := Engine.get_main_loop() as SceneTree
+	for sz: Vector2 in [Vector2(1024, 768), Vector2(1280, 720), Vector2(1600, 900)]:
+		var hud := OpenWorldHud.new()
+		hud.size = sz
+		tree.root.add_child(hud)
+		await tree.process_frame
+		for tag: String in ["NIGHT ONLY", "WET ROADS ONLY", "FOG ONLY", "RAIN ONLY"]:
+			hud.notify("NEW LIVE EVENT", "NIGHT RACE · Jawiszowice Long Street Circuit · 480 m · %s" % tag, Color("#8f7bff"))
+			await tree.process_frame
+			var b := hud.banners.get_child(hud.banners.get_child_count() - 1) as Control
+			var pill := b.find_child("TagPill", true, false) as PanelContainer
+			var tl := pill.get_node_or_null("TagLabel") as Label if pill else null
+			if pill == null or tl == null:
+				errors.append("HUD %s: %s announcement missing TagPill/TagLabel" % [sz, tag])
+			else:
+				if tl.text != tag:
+					errors.append("HUD %s: TagLabel text '%s' != '%s'" % [sz, tl.text, tag])
+				if tl.autowrap_mode != TextServer.AUTOWRAP_OFF:
+					errors.append("HUD %s: TagLabel '%s' has autowrap enabled (%d)" % [sz, tag, tl.autowrap_mode])
+				if tl.get_line_count() != 1:
+					errors.append("HUD %s: TagLabel '%s' wrapped to %d lines" % [sz, tag, tl.get_line_count()])
+				if pill.size.x > b.size.x + 1.0:
+					errors.append("HUD %s: TagPill '%s' (%.0f px) overflows banner (%.0f px)" % [sz, tag, pill.size.x, b.size.x])
+		hud.show_event("LIVE NIGHT RACE MISSION", "Bór Night Run", "NIGHT ONLY · gone when it gets light\n2.1 km", "ENTER", Color("#8f7bff"))
+		if hud.card_body.text.find("NIGHT\u00a0ONLY") < 0:
+			errors.append("HUD %s: card_body did not bind space in NIGHT ONLY" % sz)
+		hud.queue_free()
+		await tree.process_frame

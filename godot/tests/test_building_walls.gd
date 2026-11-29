@@ -253,11 +253,16 @@ func _passages(map: TownMap, errors: Array[String]) -> void:
 			errors.append("passage %d (road %s) clear height %.2f m is too low" % [pi, p.get("road"), y_clear - g])
 		# verify overhead roof/bridge geometry exists in Buildings and ceiling exists in Tunnels above cen
 		var has_over := _has_tri_over(bld_group, cen, y_clear + 0.1)
-		var has_ceil := _has_tri_over(tun_group, cen, y_clear - 0.1)
+		var has_ceil := _has_tri_over(tun_group, cen, y_clear - 0.01)
+		var min_cen_y := _min_tri_y_over(tun_group, cen)
 		if not has_over:
 			errors.append("passage %d (road %s) has no overhead building geometry at %s" % [pi, p.get("road"), cen])
 		if not has_ceil:
 			errors.append("passage %d (road %s) has no tunnel ceiling at %s" % [pi, p.get("road"), cen])
+		if min_cen_y < y_clear - 0.02:
+			errors.append("passage %d (road %s) ceiling geometry drops to %.2f m below y_clear %.2f m" % [pi, p.get("road"), min_cen_y, y_clear])
+		if not _has_portal_lintel(tun_group, cen, 16.0, y_clear + 0.35):
+			errors.append("passage %d (road %s) lacks projecting architectural portal header above %.2f m" % [pi, p.get("road"), y_clear + 0.35])
 		# drive through the passage street: no building face or wall may hit the car
 		var ri := -1
 		for k in map.raw.roads.size():
@@ -314,4 +319,49 @@ static func _has_tri_over(group: Node, p: Vector2, min_y: float) -> bool:
 			var wc := (b2 - a2).cross(p - a2) / den
 			if wb >= -1e-4 and wc >= -1e-4 and wb + wc <= 1.0001:
 				return true
+	return false
+
+static func _min_tri_y_over(group: Node, p: Vector2) -> float:
+	var best := INF
+	if group == null:
+		return best
+	for mi in group.find_children("*", "MeshInstance3D", true, false):
+		var mesh := (mi as MeshInstance3D).mesh
+		if mesh == null:
+			continue
+		var arr := mesh.surface_get_arrays(0)
+		var vs: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+		var ix = arr[Mesh.ARRAY_INDEX]
+		var idx := PackedInt32Array(ix) if ix != null else PackedInt32Array()
+		var n := idx.size() if not idx.is_empty() else vs.size()
+		for k in range(0, n, 3):
+			var a := vs[idx[k] if not idx.is_empty() else k]
+			var b := vs[idx[k + 1] if not idx.is_empty() else k + 1]
+			var c := vs[idx[k + 2] if not idx.is_empty() else k + 2]
+			var a2 := Vector2(a.x, a.z)
+			var b2 := Vector2(b.x, b.z)
+			var c2 := Vector2(c.x, c.z)
+			if p.x < minf(a2.x, minf(b2.x, c2.x)) - 0.05 or p.x > maxf(a2.x, maxf(b2.x, c2.x)) + 0.05:
+				continue
+			if p.y < minf(a2.y, minf(b2.y, c2.y)) - 0.05 or p.y > maxf(a2.y, maxf(b2.y, c2.y)) + 0.05:
+				continue
+			var den := (b2 - a2).cross(c2 - a2)
+			if absf(den) < 1e-6:
+				continue
+			var wb := (p - a2).cross(c2 - a2) / den
+			var wc := (b2 - a2).cross(p - a2) / den
+			if wb >= -1e-4 and wc >= -1e-4 and wb + wc <= 1.0001:
+				best = minf(best, a.y * (1.0 - wb - wc) + b.y * wb + c.y * wc)
+	return best
+
+static func _has_portal_lintel(group: Node, cen: Vector2, radius: float, min_y: float) -> bool:
+	if group == null:
+		return false
+	var portals := group.get_node_or_null("Portals") as MeshInstance3D
+	if portals == null or portals.mesh == null:
+		return false
+	var vs: PackedVector3Array = portals.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	for v in vs:
+		if v.y >= min_y and Vector2(v.x, v.z).distance_to(cen) <= radius:
+			return true
 	return false

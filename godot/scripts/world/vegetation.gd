@@ -27,7 +27,7 @@ const HALF_DIAG := 0.71 ## a square's half diagonal over its side: a cell's near
 ## m: a cell is planted this much before its nearest plant can show. The planting runs a few frames behind the camera
 ## (BUDGET_USEC a frame, nearest first), which at 140 km/h is 15-25 m: planted later, the far chase camera saw a cell's
 ## grass come up all at once.
-const LEAD := 26.0
+const LEAD := 34.0
 const LAYERS := 4 ## near: wheat, maize, grass, flowers
 const FAR_LAYERS := 4 ## far: grass tufts, bushes, far maize, far wheat
 const FLOWER_STEP := 1.6
@@ -38,7 +38,11 @@ const WHEAT_FAR_STEP := 5.0 ## m between far-layer wheat canopy tufts
 const GRASS_REACH := 1.0 ## m: a grass patch's blades spread this far from its middle (0.8 m, widened up to 1.25x)
 const BUDGET_USEC := 2500 ## planting time per frame
 const HANDOVER := 14.0 ## m over which the dense patches give way to the sparse ones (grass.gdshader lod_out/lod_in)
-const FAR_FADE := 50.0 ## m over which the blades sink at the far edge (at most half the reach)
+const HANDOVER_LEAD := 5.0 ## m earlier sparse patches rise before dense patches finish leaving (eliminates handover dip)
+const HANDOVER_TAIL := 4.0 ## m extra dense-patch overlap past q.near so GrassPatchLow reaches full height first
+const GRASS_FAR_FADE := 23.0 ## m over which sparse patches sink at the far edge into the already-present far tufts
+const FAR_FADE := 50.0 ## legacy constant kept for probe scripts; grass/wheat use GRASS_FAR_FADE
+const FORWARD_BIAS := 0.45 ## queue distance reduction for cells directly ahead along the camera look direction
 const TUFT_FADE := 60.0 ## m over which the tufts sink at the far ring's edge
 const CORN_FADE := 22.0 ## m over which near maize sinks as CornFar rises
 const CROP_FAR_FADE := 60.0 ## m over which far crop tufts sink into the terrain's field colour
@@ -84,6 +88,7 @@ var cells := {} ## cell key (+ FAR_KEY for a far cell) -> Node3D
 var queue: Array = [] ## [key, cx, cy, layer, cell size], nearest first
 var queued := {} ## cell key -> true while it has tasks waiting
 var _last_cell := Vector2i(1 << 30, 1 << 30)
+var _last_fwd := Vector2.ZERO
 var counts := {} ## kind -> instances alive, for the probes
 var quality := 2
 var draw_scale := 1.0
@@ -375,14 +380,33 @@ func far_radius() -> float:
 	var q: Dictionary = GRASS_QUALITY[quality]
 	return maxf(maxf(float(q.tuft), float(q.bush)), maxf(_corn_far(), _wheat_far())) + FAR_CELL * HALF_DIAG + LEAD
 
+## [lod_in, lod_out] shader bands for dense/sparse patches at the current quality.
+## Sparse patches rise earlier and reach full height before dense patches finish leaving, eliminating the bare handover dip.
+func _lod_bands() -> Array[Vector2]:
+	var near := float(GRASS_QUALITY[quality].near)
+	if near <= 0.0:
+		return [Vector2.ZERO, Vector2.ZERO]
+	var in_a := maxf(0.0, near - HANDOVER - HANDOVER_LEAD)
+	var in_b := maxf(in_a + 4.0, near - HANDOVER_LEAD)
+	var out_a := maxf(0.0, near - HANDOVER)
+	var out_b := near + HANDOVER_TAIL
+	return [Vector2(in_a, in_b), Vector2(out_a, out_b)]
+
+static func _patch_fade_span(end_dist: float) -> float:
+	return minf(GRASS_FAR_FADE, end_dist * 0.44)
+
 ## Applies current quality + draw_scale ranges to all shader uniforms and live crop MultiMesh instances.
 func _apply_ranges() -> void:
 	var q: Dictionary = GRASS_QUALITY[quality]
-	var band := Vector2(maxf(0.0, float(q.near) - HANDOVER), float(q.near)) if float(q.near) > 0.0 else Vector2.ZERO
+	var bands := _lod_bands()
+	var band_in := bands[0]
+	var band_out := bands[1]
+	var g_far := float(q.far)
+	var g_fade := _patch_fade_span(g_far)
 	for mat in [grass_mat, grass_near_mat, tuft_mat]:
 		if mat:
-			mat.set_shader_parameter("fade_start", float(q.far) - minf(FAR_FADE, float(q.far) * 0.5))
-			mat.set_shader_parameter("fade_end", float(q.far))
+			mat.set_shader_parameter("fade_start", g_far - g_fade)
+			mat.set_shader_parameter("fade_end", g_far)
 			mat.set_shader_parameter("tone_range", Vector2(TONE_NEAR, float(q.tuft)))
 	if tuft_mat:
 		tuft_mat.set_shader_parameter("fade_start", float(q.tuft) - TUFT_FADE)
@@ -392,7 +416,7 @@ func _apply_ranges() -> void:
 		bush_mat.set_shader_parameter("fade_far", float(q.bush))
 	var w_end := _wheat_near_end()
 	var w_far := _wheat_far()
-	var w_fade := minf(FAR_FADE, w_end * 0.5)
+	var w_fade := _patch_fade_span(w_end)
 	for mat in [wheat_mat, wheat_near_mat]:
 		if mat:
 			mat.set_shader_parameter("fade_start", w_end - w_fade)
@@ -421,10 +445,10 @@ func _apply_ranges() -> void:
 		corn_far_mat.set_shader_parameter("tone_range", Vector2(TONE_NEAR, c_far))
 	for mat in [grass_mat, wheat_mat]:
 		if mat:
-			mat.set_shader_parameter("lod_in", band)
+			mat.set_shader_parameter("lod_in", band_in)
 	for mat in [grass_near_mat, wheat_near_mat]:
 		if mat:
-			mat.set_shader_parameter("lod_out", band)
+			mat.set_shader_parameter("lod_out", band_out)
 	# update live crop MultiMeshes when draw_scale changes without forcing a full replant
 	var c_near_mmi_end := c_near + CELL * 0.75
 	var c_far_mmi_begin := maxf(0.0, c_near - c_fade - FAR_CELL * HALF_DIAG)
@@ -459,6 +483,7 @@ func set_draw_scale(k: float) -> void:
 	_apply_ranges()
 	if grew:
 		_last_cell = Vector2i(1 << 30, 1 << 30)
+		_last_fwd = Vector2.ZERO
 
 ## Sets the graphics preset (0 Low .. 3 Ultra) and replants: how dense and how far the grass and crops grow.
 func set_quality(level: int) -> void:
@@ -470,6 +495,7 @@ func set_quality(level: int) -> void:
 	queue.clear()
 	queued.clear()
 	_last_cell = Vector2i(1 << 30, 1 << 30)
+	_last_fwd = Vector2.ZERO
 
 ## A copy of mesh whose materials take the instance colour: all of them, or those named in `only`.
 func _prepare(mesh: Mesh, only: Array) -> Mesh:
@@ -497,7 +523,8 @@ static func cell_key(cx: int, cy: int) -> int:
 func _process(_delta: float) -> void:
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
 	if cam != null:
-		update_around(Vector2(cam.global_position.x, cam.global_position.z))
+		var f3 := -cam.global_transform.basis.z
+		update_around(Vector2(cam.global_position.x, cam.global_position.z), Vector2(f3.x, f3.z))
 	run_budget(BUDGET_USEC)
 
 ## Builds queued layers until `usec` have passed (at least one).
@@ -509,11 +536,17 @@ func run_budget(usec: int) -> void:
 			return
 
 ## Plants the cells around p and frees the far ones; the work is queued, see run_queue().
-func update_around(p: Vector2) -> void:
+## When `forward` (XZ look vector) is supplied, cells ahead of the camera are prioritised over cells behind it.
+func update_around(p: Vector2, forward := Vector2.ZERO) -> void:
+	var fwd := forward.normalized() if forward.length_squared() > 1e-6 else Vector2.ZERO
 	var here := Vector2i(floori(p.x / CELL), floori(p.y / CELL))
 	if here == _last_cell:
+		if not queue.is_empty() and fwd != Vector2.ZERO and _last_fwd.dot(fwd) < 0.7:
+			_last_fwd = fwd
+			_sort_queue(p, fwd, radius(), far_radius())
 		return
 	_last_cell = here
+	_last_fwd = fwd
 	var near_r := radius()
 	var far_r := far_radius()
 	var near_keep := near_r + CELL * 1.5
@@ -549,15 +582,28 @@ func update_around(p: Vector2) -> void:
 		queued[w[1]] = true
 		for layer in int(w[5]):
 			queue.append([w[1], w[2], w[3], layer, w[4]])
-	# nearest cells first, wherever the camera has got to (a far cell by its nearest corner: its tufts and bushes
-	# show from much further than a near cell's grass)
-	var dist := func(t: Array) -> float:
+	_sort_queue(p, fwd, near_r, far_r)
+
+## Orders queued cell layers nearest-first, biased ahead along `fwd` when non-zero so high-speed driving plants
+## upcoming cells ahead of rear ones.
+func _sort_queue(p: Vector2, fwd: Vector2, near_r: float, far_r: float) -> void:
+	var scored: Array = []
+	scored.resize(queue.size())
+	var use_fwd := fwd != Vector2.ZERO
+	for i in queue.size():
+		var t: Array = queue[i]
 		var size: float = t[4]
-		var d := Vector2((int(t[1]) + 0.5) * size, (int(t[2]) + 0.5) * size).distance_to(p)
+		var rel := Vector2((int(t[1]) + 0.5) * size, (int(t[2]) + 0.5) * size) - p
+		var d := rel.length()
 		if int(t[0]) >= FAR_KEY:
 			d = maxf(0.0, d - (far_r - near_r))
-		return d + float(t[3]) * 0.01
-	queue.sort_custom(func(a, b): return dist.call(a) < dist.call(b))
+		if use_fwd and rel.length_squared() > 1e-4:
+			var align := rel.normalized().dot(fwd)
+			d = d * (1.0 - FORWARD_BIAS * align) - align * 8.0
+		scored[i] = [d + float(t[3]) * 0.01, t]
+	scored.sort_custom(func(a, b): return float(a[0]) < float(b[0]))
+	for i in scored.size():
+		queue[i] = scored[i][1]
 
 func _free_cell(key: int) -> void:
 	var c: Node3D = cells[key]
@@ -774,13 +820,17 @@ func _plant_wheat(cell: Node3D, x0: float, y0: float) -> void:
 func _commit_patches(cell: Node3D, kind: String, xfs: Array, cols: Array, mat: Material) -> void:
 	var q: Dictionary = GRASS_QUALITY[quality]
 	var near := float(q.near)
+	var bands := _lod_bands()
+	var band_in := bands[0]
+	var band_out := bands[1]
 	var far := (_wheat_near_end() if mat == wheat_mat else float(q.far)) + CELL * 0.75 # the cell centre's distance; the shader sinks the blades by their own
 	# visibility ranges go by the cell's centre, so both kinds are drawn wherever the cell may reach into the
 	# hand-over band; the shader hands each blade over at its own distance
 	var buf := PackedFloat32Array()
 	if near > 0.0:
-		buf = _commit(cell, kind, xfs, cols, near + CELL * 0.75, wheat_near_mat if mat == wheat_mat else grass_near_mat)
-	_commit(cell, kind + "Low", xfs, cols, far, mat, maxf(0.0, near - HANDOVER - CELL * 0.75), buf)
+		buf = _commit(cell, kind, xfs, cols, band_out.y + CELL * 0.75, wheat_near_mat if mat == wheat_mat else grass_near_mat)
+	var low_begin := maxf(0.0, band_in.x - CELL * 0.75) if near > 0.0 else 0.0
+	_commit(cell, kind + "Low", xfs, cols, far, mat, low_begin, buf)
 
 ## Maize: 2-row patches aligned to CORN_ROW_DIR so rows interlock across cell boundaries (0.78 m row spacing at High/Ultra),
 ## drawn with grass.gdshader (corn_mat) for wind sway, root darkening, backlight and smooth per-plant sinking into CornFar.
@@ -842,7 +892,7 @@ func _plant_wheat_far(cell: Node3D, x0: float, y0: float) -> void:
 		var t := 0.90 + hash2(p[0], p[1], 54.0) * 0.20
 		cols.append(Color(t, t * (0.97 + 0.05 * h), t * (0.92 + 0.1 * h), 0.2 + 0.3 * vnoise(p[0], p[1], 36.0, 55.0)))
 	var w_end := _wheat_near_end()
-	var w_fade := minf(FAR_FADE, w_end * 0.5)
+	var w_fade := _patch_fade_span(w_end)
 	_commit(cell, "WheatFar", xfs, cols, _wheat_far() + FAR_CELL * HALF_DIAG, wheat_far_mat,
 		maxf(0.0, w_end - w_fade - FAR_CELL * HALF_DIAG))
 

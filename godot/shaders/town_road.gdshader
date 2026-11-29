@@ -154,6 +154,7 @@ void fragment() {
 	}
 
 	// markings (asphalt only), worn where wheels cross them
+	float paint_a = 0.0;
 	if (surf < 0.25 && v_style > 0.5) {
 		float wear = 0.78 + 0.22 * smoothstep(0.25, 0.6, g1);
 		float m = 0.0;
@@ -174,12 +175,16 @@ void fragment() {
 			m = max(m, band(abs(x), half_w - 0.45, 0.25));
 		}
 		// the paint wears through to the aggregate where the wheels cross it, and its edges are ragged
-		float chip = smoothstep(0.3, 0.62, pores + 0.35 * (spark * 0.0 + g3 - 0.5));
-		float paint_a = m * show * wear * mix(0.55, 1.0, chip) * (1.0 - 0.5 * wheel_zone);
+		float chip = smoothstep(0.3, 0.62, pores + 0.35 * (g3 - 0.5));
+		paint_a = m * show * wear * mix(0.55, 1.0, chip) * (1.0 - 0.5 * wheel_zone);
 		col = mix(col, paint_color * (0.88 + 0.12 * g3), paint_a);
 		rough = mix(rough, 0.55, paint_a);
 		spark *= 1.0 - paint_a;
 	}
+
+	// Subtle kerb/verge edge contact shadow so street edges pop crisply across all retro styles (preserving painted lines)
+	float kerb_ao = smoothstep(half_w - 0.38, half_w, abs(x)) * (surf < 0.75 ? 1.0 : 0.45);
+	col *= 1.0 - 0.20 * kerb_ao * (1.0 - paint_a * 0.85) * (1.0 - snow * 0.6);
 
 	// potholes on the lesser streets: broken through to the base, a crumbled lighter rim
 	float pot = 0.0;
@@ -212,10 +217,20 @@ void fragment() {
 	float puddle = wet * smoothstep(0.35, 0.8, dip) * (1.0 - smoothstep(half_w - 0.3, half_w, abs(x)));
 	puddle = max(puddle, wet * pot); // the holes fill first
 	float w = wet * (surf < 0.75 ? 1.0 : 0.85);
+	// natural capillary damp darkening halo right around puddle rims
+	float puddle_rim = smoothstep(0.22, 0.46, dip) * (1.0 - smoothstep(0.45, 0.82, dip)) * smoothstep(0.25, 0.55, w) * (1.0 - snow * 0.8);
 	col *= mix(1.0, 0.55, w);
-	// a wet film is a sheen, not a mirror, and the pores keep it uneven; after dark the lamps streak across it
-	rough = mix(rough, mix(0.3, 0.16, night) + 0.18 * (pores - 0.5) * 0.0, w * 0.8);
+	col *= 1.0 - 0.18 * puddle_rim;
+	col = mix(col, col * 0.86, puddle * (1.0 - snow * 0.8));
+	// a wet film is a sheen, not a mirror, and macro pores keep it subtly uneven by day while staying steady under night lamps
+	rough = mix(rough, mix(0.3, 0.16, night) + 0.06 * (pores - 0.5) * (1.0 - 0.7 * night), w * 0.8);
 	rough = mix(rough, mix(0.04, 0.025, night), puddle);
+	// subtle grazing-angle Fresnel sky/wet-sheen lift on wet roads (smooth geometric NORMAL avoids aggregate glitter)
+	float ndv = clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0);
+	float wet_fres = pow(1.0 - ndv, 4.0);
+	float sheen_w = smoothstep(0.25, 0.75, w) * (1.0 - snow * 0.85) * (surf < 0.75 ? 1.0 : 0.35);
+	vec3 sheen_tint = mix(vec3(0.14, 0.17, 0.21), vec3(0.03, 0.045, 0.07), night);
+	col += sheen_tint * wet_fres * sheen_w * (0.55 + 0.45 * puddle) * 0.52;
 	spark *= 1.0 - w;
 	// rain rings in the puddles
 	vec2 ringv = vec2(0.0);
@@ -240,7 +255,7 @@ void fragment() {
 	spark *= 1.0 - night;
 	float px_fade = (1.0 - smoothstep(0.004, 0.02, px) * 0.85) * (1.0 - 0.6 * night);
 	bump = bump * px_fade + ringv;
-	float spec_k = 0.4 + 0.3 * w;
+	float spec_k = 0.4 + 0.3 * w + wet_fres * sheen_w * 0.10 * (1.0 - night * 0.75);
 	rough = mix(rough, 0.3, spark * 0.7 * (1.0 - flat_k));
 	spec_k += spark * 0.4;
 	ALBEDO = col;

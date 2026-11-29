@@ -68,9 +68,24 @@ vec3 procedural(vec3 d) {
 	float h = clamp(up, 0.0, 1.0);
 	vec3 col = mix(horizon_color, top_color, pow(h, 0.55));
 	// warm band hugging the horizon on the sun's side at dawn and dusk
-	float toward_sun = max(dot(normalize(vec3(d.x, 0.0, d.z) + 1e-5), normalize(vec3(sun_dir.x, 0.0, sun_dir.z) + 1e-5)), 0.0);
+	vec3 hor_d = normalize(vec3(d.x, 0.0, d.z) + 1e-5);
+	vec3 hor_s = normalize(vec3(sun_dir.x, 0.0, sun_dir.z) + 1e-5);
+	float az_sun = dot(hor_d, hor_s);
+	float toward_sun = max(az_sun, 0.0);
 	float band = exp(-abs(up) * 9.0) * (0.35 + 0.65 * pow(toward_sun, 3.0));
 	col = mix(col, glow_color, clamp(band * glow_amount, 0.0, 1.0));
+	if (up > 0.0) {
+		// Atmospheric Mie forward scattering: warm golden-hour / dusk dome near the low sun horizon
+		float sd_mie = max(dot(d, normalize(sun_dir)), 0.0);
+		float warm_atm = clamp(glow_amount + max(halo_amount - 0.35, 0.0) * 0.85, 0.0, 1.0) * (1.0 - overcast) * (1.0 - night);
+		float mie_air = exp(-h * 4.2) * smoothstep(0.0, 0.08, h + 0.02);
+		float mie_phase = pow(sd_mie, 4.0) * 0.35 + pow(sd_mie, 14.0) * 0.45;
+		vec3 mie_tint = mix(sun_color, glow_color, 0.55);
+		col += mie_tint * mie_phase * mie_air * warm_atm * 0.42;
+		// Subtle cool anti-solar twilight deepening opposite the low sun for 360-degree horizon depth
+		float anti_sun = max(-az_sun, 0.0);
+		col *= 1.0 - vec3(0.10, 0.07, 0.0) * exp(-h * 5.0) * pow(anti_sun, 2.0) * glow_amount * (1.0 - overcast) * (1.0 - night);
+	}
 	// the ground side fades to a dim, horizon-tinted floor
 	vec3 floor_col = mix(horizon_color * 0.62, ground_color, clamp(-up * 6.0, 0.0, 1.0));
 	col = up < 0.0 ? floor_col : col;
@@ -102,12 +117,19 @@ vec4 clouds(vec3 d) {
 	float paint = cloud_paint * (1.0 - overcast);
 	float dens = smoothstep(1.0 - cover, 1.0 - cover + mix(0.32, 0.16, paint), n) * smoothstep(0.0, 0.12, up);
 	float lit = clamp(0.55 + 0.45 * dot(normalize(vec3(d.x, 0.0, d.z) + 1e-5), normalize(vec3(sun_dir.x, 0.0, sun_dir.z) + 1e-5)), 0.0, 1.0);
-	// painted: thin edges catch the light, thick cores and the side away from the sun go to the shade colour
-	float core = smoothstep(1.0 - cover + 0.08, 1.0 - cover + 0.5, n);
-	lit = mix(lit, clamp(lit * (1.15 - core * 0.55) + 0.1, 0.0, 1.0), paint);
+	// directional self-shadowing (1 sun-side density tap) + deeper cloud bellies and crisp silver-lining rims
+	vec2 sun_xz = normalize(vec2(sun_dir.x, sun_dir.z) + 1e-5);
+	float n_sun = texture(cloud_noise, p + wind + sun_xz * 0.024).r;
+	float self_lit = clamp(0.55 + (n - n_sun) * 2.2, 0.0, 1.0);
+	float core = smoothstep(1.0 - cover + 0.06, 1.0 - cover + 0.48, n);
+	float depth_k = mix(0.45, 1.0, paint) * (1.0 - overcast * 0.7) * (1.0 - night * 0.85);
+	lit = mix(lit, clamp(lit * (1.12 - core * 0.52) * (0.72 + 0.42 * self_lit) + 0.08, 0.0, 1.0), depth_k);
 	vec3 cloud = mix(cloud_shade, cloud_lit, lit * (1.0 - overcast * 0.6));
-	float rim = pow(max(dot(d, normalize(sun_dir)), 0.0), 12.0) * (1.0 - core);
-	cloud += cloud_lit * rim * 0.5 * paint;
+	float sun_dot = max(dot(d, normalize(sun_dir)), 0.0);
+	float edge_thin = smoothstep(0.0, 0.35, dens) * (1.0 - core * 0.85);
+	float rim = (pow(sun_dot, 10.0) * 0.55 + pow(sun_dot, 36.0) * 0.65) * edge_thin * (1.0 - overcast * 0.85) * (1.0 - night);
+	vec3 rim_col = mix(cloud_lit, mix(sun_color, glow_color, glow_amount * 0.6) * 1.25, 0.4 + 0.45 * glow_amount);
+	cloud += rim_col * rim * mix(0.38, 0.68, paint);
 	cloud = mix(cloud, glow_color * 1.2, glow_amount * 0.45 * (1.0 - overcast));
 	cloud += city_glow * 1.6 * exp(-up * 3.0);
 	return vec4(cloud, dens * 0.92);
@@ -123,8 +145,9 @@ void sky() {
 		float disc = smoothstep(0.99985, 0.99993, sd);
 		float halo = pow(max(sd, 0.0), 900.0) * 0.6 + pow(max(sd, 0.0), 40.0) * 0.12;
 		col += sun_color * (disc * 22.0 + halo * 2.0) * sun_disc * (1.0 - overcast * 0.92) * (1.0 - night);
-		// a wide aureole, warm at the golden hour
-		col += sun_color * pow(max(sd, 0.0), 8.0) * 0.18 * halo_amount * (1.0 - overcast) * (1.0 - night);
+		// a wide warm Mie aureole around the sun, richest at golden hour and dusk
+		vec3 aureole_col = mix(sun_color, glow_color, clamp(glow_amount * 0.45, 0.0, 0.45));
+		col += aureole_col * pow(max(sd, 0.0), 8.0) * 0.21 * halo_amount * (1.0 - overcast) * (1.0 - night);
 		float md = dot(d, normalize(moon_dir));
 		float moon = smoothstep(0.99955, 0.99968, md);
 		col += vec3(0.85, 0.88, 0.95) * (moon * 3.0 + pow(max(md, 0.0), 400.0) * 0.25) * night * (1.0 - overcast * 0.85);

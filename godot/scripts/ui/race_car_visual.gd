@@ -1261,9 +1261,14 @@ static func headlamp_level(night: float) -> float:
 
 ## The night's ambient on the shared mirror passes and particles (the lamps are per car: set_lamps, from sync).
 static func set_night(night: float) -> void:
-	_shared_resources() # the stock car's resources (and the shared ones) exist
+	var coat: ShaderMaterial = _shared_resources().coat
+	if is_equal_approx(float(coat.get_meta("night", -1.0)), night) and int(coat.get_meta("night_n", -1)) == _env_materials.size():
+		return
+	coat.set_meta("night", night)
+	coat.set_meta("night_n", _env_materials.size())
 	for m in _env_materials:
 		m.set_shader_parameter("strength", float(m.get_meta("day_strength")) * (1.0 - 0.9 * night))
+		m.set_shader_parameter("night", night)
 	var amb := Color(0.12, 0.14, 0.20).lerp(Color(0.52, 0.56, 0.62), 1.0 - night)
 	var sun_col := Color(0.08, 0.10, 0.15).lerp(Color(1.0, 0.95, 0.88), 1.0 - night)
 	FxParticles.set_environment_lighting(amb, sun_col, Vector3(0.3, 0.8, 0.3))
@@ -1297,8 +1302,12 @@ func _update_sun() -> void:
 				break
 		if not is_instance_valid(_sun):
 			return
-	if _world == null and _sky_mat and _sky_mat.get_shader_parameter("top_color") is Color:
-		set_sky(_sky_mat.get_shader_parameter("top_color"), _sky_mat.get_shader_parameter("horizon_color"))
+	if _world == null and _sky_mat:
+		if _sky_mat.get_shader_parameter("top_color") is Color:
+			set_sky(_sky_mat.get_shader_parameter("top_color"), _sky_mat.get_shader_parameter("horizon_color"))
+		var sn = _sky_mat.get_shader_parameter("night")
+		if sn is float or sn is int:
+			set_night(float(sn))
 	var dir := _sun.global_basis.z.normalized() # a light shines along -Z, so the sun lies along +Z
 	var power := clampf(_sun.light_energy, 0.0, 2.5) * (1.0 if _sun.visible else 0.0)
 	var sig := Vector4(dir.x, dir.y, dir.z, power)

@@ -56,7 +56,7 @@ kit.MATERIALS.update({
 	"Red": (srgb("#c01a1a"), 0.4, 0.1, {}),
 	"Black": (srgb("#141516"), 0.6, 0.0, {}),
 	"Glass": (srgb("#27343d"), 0.06, 0.6, {}),
-	"Board": (srgb("#ffffff"), 0.5, 0.0, {}),
+	"Board": (srgb("#ffffff"), 0.82, 0.0, {}),
 	"Banner": (srgb("#c8102e"), 0.6, 0.0, {"double": True}),
 	"Livery": (srgb("#ffffff"), 0.35, 0.1, {}),
 	"Rubber": (srgb("#141414"), 0.85, 0.0, {}),
@@ -125,25 +125,24 @@ def marshal_post():
 	return mb
 
 
-BOARD_DIGITS = 0.8 # text size (m): the three digits span about 1.3 of the 1.5 m face
-BOARD_BOLD = 0.035 # outline growth per stroke side (m)
+BOARD_DIGITS = 0.95  # text size (m): large bold digits filling the 1.8 x 1.6 m face for 60-100 m readability
+BOARD_BOLD = 0.048  # outline growth per stroke side (m)
 
 
 def brake_board(label):
-	"""Braking board on two posts, showing label (e.g. "100"). 1.5 m square (a real distance board is 1-1.5 m), the
-	digits bold and filling the face: the thin 0.62 m default-face digits on a 1.3 m board melted together beyond 40 m
-	(playtest 2026-11-22)."""
+	"""Braking board on two posts, showing label (e.g. "100"). 1.8 x 1.6 m high-contrast matte white face with a
+	crisp 0.065 m black outer frame and bold black digits sized to read cleanly from 60-100 m."""
 	mb = MB()
-	w, h, z0 = 1.5, 1.5, 0.9
+	w, h, z0 = 1.8, 1.6, 0.9
 	mb.colour = srgb("#3a3f45")
-	for x in (-0.52, 0.52):
+	for x in (-0.62, 0.62):
 		mb.box((x - 0.045, 0.02, 0), (x + 0.045, 0.1, z0 + h - 0.1), "SteelPaint", skip=("-z",))
 	mb.colour = (1, 1, 1)
 	mb.quad((-w / 2, 0, z0), (w / 2, 0, z0), (w / 2, 0, z0 + h), (-w / 2, 0, z0 + h), "Board", (0, -1, 0))
-	mb.colour = srgb("#141516")
-	mb.box((-w / 2 - 0.03, 0.0, z0 - 0.03), (w / 2 + 0.03, 0.04, z0 + h + 0.03), "Black", skip=("-y",))
-	# a thin black border and the distance in black
-	b = 0.05
+	mb.colour = srgb("#0b0c0d")
+	mb.box((-w / 2, 0.002, z0), (w / 2, 0.042, z0 + h), "Black", skip=("-y",))
+	# crisp thick black outer frame and high-contrast bold black distance digits
+	b = 0.065
 	for a, c in (((-w / 2, z0), (w / 2, z0 + b)), ((-w / 2, z0 + h - b), (w / 2, z0 + h)),
 			((-w / 2, z0), (-w / 2 + b, z0 + h)), ((w / 2 - b, z0), (w / 2, z0 + h))):
 		mb.quad((a[0], -0.003, a[1]), (c[0], -0.003, a[1]), (c[0], -0.003, c[1]), (a[0], -0.003, c[1]), "Black", (0, -1, 0))
@@ -530,7 +529,7 @@ def main():
 		cam = kit.setup_preview(ground=120.0)
 		kit.place(objs["MarshalPost"], (-12, 0, 0))
 		for i, k in enumerate(("500", "400", "300", "200", "100")):
-			kit.place(objs["BrakeBoard_" + k], (-6 + i * 2.0, -2, 0))
+			kit.place(objs["BrakeBoard_" + k], (-6.4 + i * 2.3, -2, 0))
 		kit.place(objs["Transporter"], (6, 6, 0))
 		kit.place(objs["TransporterLivery"], (6, 6, 0))
 		kit.place(objs["BridgeSpan"], (0, 25, 0), scale=(2.0, 1, 1))
@@ -543,6 +542,7 @@ def main():
 			ob.hide_render = True
 		kit.render(cam, os.path.join(out, "furniture.png"), (0, -26, 9), (0, 6, 2.5), 60)
 		kit.render(cam, os.path.join(out, "furniture_close.png"), (-9, -7, 3.2), (-12, 0, 2.2), 50)
+		kit.render(cam, os.path.join(out, "brake_boards.png"), (-1.8, -14.0, 2.0), (-1.8, -2.0, 1.7), 50)
 		kit.render(cam, os.path.join(out, "tyrewall.png"), (-6, -14, 2.4), (-10, -9, 0.6), 50)
 		# Dedicated preview of the street/rally stage dressing pieces
 		for ob in list(bpy.data.objects):

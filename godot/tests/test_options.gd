@@ -73,7 +73,7 @@ func _volumes(errors: Array[String]) -> void:
 	for key in AudioSettings.levels:
 		AudioSettings.levels[key] = 100
 	AudioSettings.apply()
-	for bus in ["Master", "Engine", "CarFx", "World"]:
+	for bus in ["Master", "Engine", "CarFx", "World", "Music"]:
 		var i := AudioServer.get_bus_index(bus)
 		if AudioServer.get_bus_volume_db(i) != 0.0 or AudioServer.is_bus_mute(i):
 			errors.append("at 100%% the %s bus should be at 0 dB, unmuted" % bus)
@@ -196,13 +196,14 @@ func _game_options(errors: Array[String]) -> void:
 	var game = load("res://ui/game.tscn").instantiate()
 	root.add_child(game)
 
-	for key in ["master", "engine", "effects", "voice"]:
+	for key in ["master", "engine", "effects", "music", "voice"]:
 		if not game.audio_pickers.has(key):
 			errors.append("Options should have a %s volume picker" % key)
 	var items: Array = game._options_focus_items()
 	var order := [game.display_mode_picker, game.resolution_picker, game.aspect_picker, game.hud_width_picker]
-	for key in ["master", "engine", "effects", "voice"]:
+	for key in ["master", "engine", "effects", "music", "voice"]:
 		order.append(game.audio_pickers.get(key))
+	order.append(game.radio_station_picker)
 	var at := -1
 	for c in order:
 		var i: int = items.find(c)
@@ -214,7 +215,7 @@ func _game_options(errors: Array[String]) -> void:
 		errors.append("the resolution picker should list Auto, Native and the window's size")
 
 	# save, scramble, load (including via the Options UI volume pickers and mute at 0%)
-	var picker_targets := {"master": 7, "engine": 3, "effects": 0, "voice": 9} # 70%, 30%, Off, 90%
+	var picker_targets := {"master": 7, "engine": 3, "effects": 0, "music": 6, "voice": 9} # 70%, 30%, Off, 60%, 90%
 	for key in picker_targets:
 		var picker: MenuSelector = game.audio_pickers[key]
 		picker.select(picker_targets[key])
@@ -244,7 +245,7 @@ func _game_options(errors: Array[String]) -> void:
 	game.graphics_resolution = Vector2i(-1, -1)
 	game.graphics_aspect = 0
 	HudLayout.hud_width = HudLayout.WIDTH_FULL
-	AudioSettings.levels = {"master": 100, "engine": 100, "effects": 100, "voice": 100}
+	AudioSettings.levels = {"master": 100, "engine": 100, "effects": 100, "music": 100, "voice": 100}
 	AudioSettings.apply()
 	game._load_graphics_settings()
 	# Fresh instance loads the saved graphics.cfg into its Options UI pickers and AudioServer buses
@@ -267,7 +268,7 @@ func _game_options(errors: Array[String]) -> void:
 	game.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	game.hud_width_picker.select(HudLayout.WIDTH_16_9)
 	HudLayout.hud_width = HudLayout.WIDTH_16_9
-	if AudioSettings.levels != {"master": 70, "engine": 30, "effects": 0, "voice": 90}:
+	if AudioSettings.levels != {"master": 70, "engine": 30, "effects": 0, "music": 60, "voice": 90}:
 		errors.append("the volumes should load back: %s" % [AudioSettings.levels])
 	if absf(AudioServer.get_bus_volume_db(AudioServer.get_bus_index("Master")) - linear_to_db(0.7)) > 0.001:
 		errors.append("loading should apply Master volume to the Master bus")

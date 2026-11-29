@@ -50,9 +50,13 @@ detail under **Options**.
   player drift assist).
 - **Open-world racing:** EventTrack/EventField race-sim AI, dynamic racing-line chevrons, campaign Away Races gate and cutscene, visible seated drivers, start gantries and event crowds.
 - **Visuals & conditions:** day and night, dynamic weather (dry, wet, snow, hail, fog, variable) in races and
-  free roam, 6 retro post-process styles, a Gran Turismo-style rear-view mirror, and Camera & Screen Effects
-  (bloom, lens flare, speed FOV, radial speed blur).
-- **Campaign rules (0.5.9):** arcade-style campaign progression, Hypercar handling and co-driver calls; save/cache hardening shipped in 0.5.8.
+  free roam, 6 retro post-process styles, a Gran Turismo-style rear-view mirror, Camera & Screen Effects
+  (bloom, lens flare, speed FOV, radial speed blur), and upgraded water, car clearcoat, wet road, sky, and building shaders.
+- **Soundtrack & radio (`0.6.1`):** built-in `MusicPlayer` radio (`N` next track, `Shift+N` cycle station,
+  Options → Audio `MUSIC` volume & `RADIO STATION` picker, co-driver voice ducking, and "NOW PLAYING" toast)
+  featuring 4 original tracks produced in Logic Pro across EDM (*Neon Apex*), Nu-Metal (*Redline Static*),
+  Hard Rock (*Tarmac Overdrive*), and Hip-Hop (*Brzeszcze Midnight*).
+- **Campaign rules (0.5.9):** arcade-style campaign progression, Hypercar handling and co-driver calls; save/cache hardening shipped in 0.5.8 and expanded in 0.6.1.
 - **Damage & festival (0.5.5):** hinged and detachable body panels (bonnet, doors, bumpers,
   boot/tailgate), bending and detaching wheels, spider-web windscreen cracks and shattering side/rear glass,
   per-lamp breakage, localised crush deformation and scraped bare metal; plus Brzeszcze dressed as a sports
@@ -61,18 +65,12 @@ detail under **Options**.
 
 ## What's being worked on
 
-Last updated 2026-11-26, at version 0.6.0. The full task list is in [`TASKS.md`](TASKS.md); the port status is in
+Last updated 2026-11-29, at version 0.6.1. The full task list is in [`TASKS.md`](TASKS.md); the port status is in
 [`godot/README.md`](godot/README.md).
-
-**Landed on `main` for `0.6.1` (polish & hardening, awaiting release cut)**
-
-- Security: closed the remaining `user://assets` `ResourceLoader` path in `WorldAssets` and added integrity/type validation (`SEICMAP1` magic, MD5 digest, plain-data & member-type checks) to `TownMap` snapshots.
-- Open-world event polish: fixed `EventField` finish-line accuracy, aligned starting-grid & rival visuals, added sprint length/class details to beacon cards, and hardened the release gate and headless test runners.
 
 **Playtest and feel tuning (by hand)**
 
-- Physical gamepad feel, the 16-stage campaign and its balance, weather- and time-gated live events, and
-  damage/festival visual polish.
+- Physical gamepad feel, the 16-stage campaign and its balance, weather- and time-gated live events, visual eye-check of the 0.6.1 shader & open-world upgrades, and damage/festival visual polish.
 
 ## Controls
 
@@ -94,6 +92,7 @@ Keyboard and gamepad both work. Press **H** during a race to show the controls o
 | `L` / `G` / `V` / `O` | — | Racing line / ghost car / speed limiter / autopilot (race) |
 | `M` or `Tab` / `G` / `Enter` / `T` | `Back` / `D-pad ↑` / `B` | Open-world map / GPS / start event / advance time |
 | `F1` | — | Cycle retro graphics styles |
+| `N` / `Shift+N` | — | Next soundtrack track / cycle radio station |
 | `H` / `M` (race) | — | Toggle controls help / mute |
 | `Esc` | `Start` | Pause |
 

@@ -18,15 +18,15 @@ func run() -> Array:
 	completed = true
 	return errors
 
-## A distance board is 1.5 m square (a real one is 1-1.5 m) and its three digits stand at least 0.55 m tall and span at
-## least 0.95 m of the face (they were 0.62 m size in a thin face on a 1.3 m board: melted together beyond 40 m).
+## A distance board is 1.8 x 1.6 m (crisp 0.065 m black frame, matte white face) and its three bold digits stand at
+## least 0.65 m tall and span at least 1.15 m inside the frame so they stay readable at 60-100 m without border clipping.
 func _boards() -> void:
 	var scene := load("res://models/furniture.glb") as PackedScene
 	check(scene != null, "furniture.glb does not load")
 	if scene == null:
 		return
 	var root := scene.instantiate()
-	for label in ["100", "200", "300"]:
+	for label in ["100", "200", "300", "400", "500"]:
 		var mi := root.find_child("BrakeBoard_" + label, true, false) as MeshInstance3D
 		check(mi != null, "furniture.glb has no BrakeBoard_%s" % label)
 		if mi == null:
@@ -44,13 +44,18 @@ func _boards() -> void:
 				if nm == "Board":
 					face = face.expand(p) if have_face else AABB(p, Vector3.ZERO)
 					have_face = true
-				elif nm == "Black" and absf(p.x) < 0.6 and p.y > 0.98 and p.y < 2.32:
+				elif nm == "Black" and absf(p.x) < 0.82 and p.y > 0.98 and p.y < 2.42:
 					digits = digits.expand(p) if have_digits else AABB(p, Vector3.ZERO)
 					have_digits = true
-		check(have_face and face.size.x >= 1.4 and face.size.x <= 1.6 and face.size.y >= 1.4 and face.size.y <= 1.6,
-			"board %s: the face is %s m, not a 1.5 m square" % [label, face.size])
-		check(have_digits and digits.size.y >= 0.55 and digits.size.x >= 0.95,
-			"board %s: the digits are %s m, not at least 0.95 x 0.55" % [label, digits.size])
+		check(have_face and face.size.x >= 1.7 and face.size.x <= 1.9 and face.size.y >= 1.5 and face.size.y <= 1.7,
+			"board %s: the face is %s m, expected ~1.8 x 1.6 m" % [label, face.size])
+		check(have_digits and digits.size.y >= 0.65 and digits.size.x >= 1.15,
+			"board %s: the digits are %s m, expected at least 1.15 x 0.65" % [label, digits.size])
+		if have_face and have_digits:
+			var inner_x := face.size.x * 0.5 - 0.065
+			check(absf(digits.position.x) < inner_x and absf(digits.end.x) < inner_x
+				and digits.position.y > face.position.y + 0.065 and digits.end.y < face.end.y - 0.065,
+				"board %s: digits %s clip the 0.065 m outer frame of face %s" % [label, digits, face])
 	root.free()
 
 func _banner_geometry() -> void:

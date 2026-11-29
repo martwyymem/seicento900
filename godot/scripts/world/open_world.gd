@@ -69,6 +69,7 @@ var sun: DirectionalLight3D
 var quality := 2 ## graphics preset level (GraphicsPresets): 0 Low .. 3 Ultra
 var env: Environment
 var sky_mat: ShaderMaterial
+var _water_mat: ShaderMaterial ## shared Water shader material built by TownBuilder (synced in _apply_time)
 var car_visual: Node3D
 var surface_fx: SurfaceFeedback ## dust, kick-up, tyre smoke and the gravel/grass/wind loops
 var weather_fx: WeatherParticles ## falling rain, splashes, mist, snow, hail and fog wisps round the camera
@@ -305,6 +306,7 @@ func suspend() -> void:
 	hide()
 
 func _exit_tree() -> void:
+	_water_mat = null
 	if live and live.is_running():
 		live.abandon()
 	if surface_fx:
@@ -668,6 +670,27 @@ func _apply_time() -> void:
 			m.set_shader_parameter("wet", damp if street else wet)
 			m.set_shader_parameter("rain", rain)
 			m.set_shader_parameter("snow", snow)
+	if _water_mat == null and is_instance_valid(world):
+		var wg := world.get_node_or_null("Water")
+		if wg and wg.get_child_count() > 0:
+			var wi := wg.get_child(0) as MeshInstance3D
+			if wi and wi.material_override is ShaderMaterial:
+				_water_mat = wi.material_override as ShaderMaterial
+	if _water_mat:
+		if sky_mat:
+			var s_top = sky_mat.get_shader_parameter("top_color")
+			var s_hor = sky_mat.get_shader_parameter("horizon_color")
+			if s_top is Color:
+				_water_mat.set_shader_parameter("sky_top", s_top)
+			if s_hor is Color:
+				_water_mat.set_shader_parameter("sky_horizon", s_hor)
+		_water_mat.set_shader_parameter("sun_dir", dir)
+		_water_mat.set_shader_parameter("sun_color", day_col.lerp(gold_col, golden))
+		_water_mat.set_shader_parameter("sun_power", clampf(sun.light_energy * 0.55, 0.0, 1.4))
+		_water_mat.set_shader_parameter("night", night)
+		_water_mat.set_shader_parameter("wet", wet)
+		_water_mat.set_shader_parameter("rain", rain)
+		_water_mat.set_shader_parameter("snow", snow)
 	# the beams with the lamp lenses (race_car_visual.gd set_lamps follows the same level)
 	var beams: float = CAR_VISUAL.headlamp_level(night)
 	for h in headlights: # (a smashed headlamp throws no beam)

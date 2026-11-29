@@ -82,7 +82,57 @@ func run() -> Array:
 	veg.plant_all()
 	if int(veg.counts.get("GrassPatch", 0)) != 0 or int(veg.counts.get("GrassPatchLow", 0)) < 1000:
 		errors.append("Low quality: %d dense, %d sparse grass patches" % [int(veg.counts.get("GrassPatch", 0)), int(veg.counts.get("GrassPatchLow", 0))])
+	# LOD handover overlap & far-fade clearance across all presets (no bare mid-range band)
+	for q in veg.GRASS_QUALITY.size():
+		veg.set_quality(q)
+		var qd: Dictionary = veg.GRASS_QUALITY[q]
+		var lod_in: Vector2 = veg.grass_mat.get_shader_parameter("lod_in")
+		var lod_out: Vector2 = veg.grass_near_mat.get_shader_parameter("lod_out")
+		var fade_s: float = veg.grass_mat.get_shader_parameter("fade_start")
+		var fade_e: float = veg.grass_mat.get_shader_parameter("fade_end")
+		if fade_e - fade_s < 18.0:
+			errors.append("quality %d: grass far fade band too narrow (%.1f..%.1f)" % [q, fade_s, fade_e])
+		if float(qd.near) > 0.0:
+			if not (lod_in.x < lod_in.y and lod_out.x < lod_out.y):
+				errors.append("quality %d: invalid LOD bands in=%s out=%s" % [q, lod_in, lod_out])
+			if lod_in.y >= lod_out.y or lod_in.x >= lod_out.x:
+				errors.append("quality %d: GrassPatchLow lod_in %s does not finish rising before GrassPatch lod_out %s clears" % [q, lod_in, lod_out])
+			if fade_s <= lod_out.y + 4.0:
+				errors.append("quality %d: grass fade_start %.1f begins too close to lod_out.y %.1f" % [q, fade_s, lod_out.y])
+		else:
+			if lod_in != Vector2.ZERO or lod_out != Vector2.ZERO:
+				errors.append("quality %d: Low preset should not set LOD handover bands (%s / %s)" % [q, lod_in, lod_out])
+		if q == 2 and fade_s < 40.0:
+			errors.append("High preset: grass fade_start %.1f should hold full height past 40 m" % fade_s)
+		if q == 3 and fade_s < 50.0:
+			errors.append("Ultra preset: grass fade_start %.1f should hold full height past 50 m" % fade_s)
 	veg.set_quality(2)
+	veg.update_around(Vector2(1500.0, -1200.0))
+	veg.plant_all()
+	var hi_in: Vector2 = veg.grass_mat.get_shader_parameter("lod_in")
+	var hi_out: Vector2 = veg.grass_near_mat.get_shader_parameter("lod_out")
+	var near_end := _first_range(veg, "GrassPatch")
+	var low_begin := _first_range_begin(veg, "GrassPatchLow")
+	if near_end < hi_out.y + veg.CELL * veg.HALF_DIAG:
+		errors.append("GrassPatch visibility_range_end %.1f clips before lod_out.y %.1f + cell diag" % [near_end, hi_out.y])
+	if low_begin > maxf(0.0, hi_in.x - veg.CELL * veg.HALF_DIAG) + 0.1:
+		errors.append("GrassPatchLow visibility_range_begin %.1f starts after lod_in.x %.1f - cell diag" % [low_begin, hi_in.x])
+	# forward-biased queue priority: cells ahead along camera forward plant before symmetric rear cells
+	var probe_p := Vector2(1500.0, -1200.0)
+	var c0 := Vector2i(floori(probe_p.x / veg.CELL), floori(probe_p.y / veg.CELL))
+	var cell_centre := Vector2((c0.x + 0.5) * veg.CELL, (c0.y + 0.5) * veg.CELL)
+	veg.set_quality(2)
+	veg.update_around(cell_centre, Vector2(1.0, 0.0))
+	var fwd_idx := _queue_index(veg, veg.cell_key(c0.x + 2, c0.y))
+	var back_idx := _queue_index(veg, veg.cell_key(c0.x - 2, c0.y))
+	if fwd_idx < 0 or back_idx < 0 or fwd_idx >= back_idx:
+		errors.append("forward priority (+X): ahead cell idx %d did not precede rear cell idx %d" % [fwd_idx, back_idx])
+	veg.update_around(cell_centre, Vector2(-1.0, 0.0))
+	var fwd_idx2 := _queue_index(veg, veg.cell_key(c0.x - 2, c0.y))
+	var back_idx2 := _queue_index(veg, veg.cell_key(c0.x + 2, c0.y))
+	if fwd_idx2 < 0 or back_idx2 < 0 or fwd_idx2 >= back_idx2:
+		errors.append("forward priority re-sort (-X): ahead cell idx %d did not precede rear cell idx %d" % [fwd_idx2, back_idx2])
+	veg.plant_all()
 	# moving the camera frees the far cells and plants the near ones
 	var before: int = veg.cells.size()
 	veg.update_around(wheat + Vector2(2000.0, 0.0))
@@ -111,3 +161,16 @@ static func _first_range(veg, kind: String) -> float:
 			if ch is MultiMeshInstance3D and String(ch.name) == kind:
 				return (ch as MultiMeshInstance3D).visibility_range_end
 	return -1.0
+
+static func _first_range_begin(veg, kind: String) -> float:
+	for k in veg.cells:
+		for ch in (veg.cells[k] as Node3D).get_children():
+			if ch is MultiMeshInstance3D and String(ch.name) == kind:
+				return (ch as MultiMeshInstance3D).visibility_range_begin
+	return -1.0
+
+static func _queue_index(veg, key: int) -> int:
+	for i in veg.queue.size():
+		if int(veg.queue[i][0]) == key:
+			return i
+	return -1

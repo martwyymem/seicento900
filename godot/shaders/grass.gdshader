@@ -41,7 +41,7 @@ varying float v_far;
 // 1 before this blade's turn in band [a, b], 0 after it: each blade goes over a fifth of the band, at a point set by
 // its own random
 float blade_leaves(vec2 band, float d, float rnd) {
-	float w = band.y - band.x;
+	float w = max(band.y - band.x, 1e-4);
 	float at = band.x + w * rnd * 0.8;
 	return 1.0 - smoothstep(at, at + w * 0.2, d);
 }
@@ -62,10 +62,10 @@ void vertex() {
 	float keep = blade_leaves(vec2(fade_start, fade_end), d, v_rnd);
 	keep *= 1.0 - smoothstep(fade_start, fade_end, d) * 0.5;
 	v_far = tone_range.y > 0.0 ? smoothstep(tone_range.x, tone_range.y, d) : smoothstep(fade_start - 20.0, fade_end, d);
-	if (lod_out.y > 0.0) {
+	if (lod_out.y > lod_out.x) {
 		keep *= blade_leaves(lod_out, d, v_rnd);
 	}
-	if (lod_in.y > 0.0) {
+	if (lod_in.y > lod_in.x) {
 		keep *= 1.0 - blade_leaves(lod_in, d, fract(v_rnd * 7.31 + 0.37));
 	}
 	VERTEX.y *= keep;
@@ -77,7 +77,7 @@ void vertex() {
 	float front = dot(wp.xz, wd) * 0.09 - t * 1.3;
 	float gust = 0.55 + 0.45 * sin(front) * sin(front * 0.37 + 1.7);
 	float flutter = sin(t * 3.1 + v_rnd * 6.283 + wp.x * 0.7) * 0.35;
-	float bend = h * h * wind_strength * (gust + flutter * 0.5);
+	float bend = h * h * wind_strength * (gust + flutter * 0.5) * keep;
 	vec3 push = vec3(wd.x, -0.25 * abs(gust), wd.y) * bend;
 	// into model space: MODEL_MATRIX is a rotation and a scale, so its transpose over the squared scale inverts it
 	mat3 m = mat3(MODEL_MATRIX);

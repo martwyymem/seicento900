@@ -4,8 +4,10 @@
 ##     Engine  the player's synthesised engine (RaceAudio, with its gear whine and pit beeps)
 ##     CarFx   the player's car: kerbs, gravel, grass, scrapes, wind, spray, its hits
 ##   World  the other cars, the crowds, rain and hail, the hits around the circuit, the pit crews
-## ENGINE drives the Engine bus, EFFECTS both CarFx and World. The co-driver speaks through the system's
-## text-to-speech, outside Godot's mixer, so his volume (with MASTER's) is handed to tts_speak instead.
+##   Music  the in-game soundtrack radio (MusicPlayer, defaults to 70 % so engines and co-driver sit on top)
+## ENGINE drives the Engine bus, EFFECTS both CarFx and World, MUSIC the Music bus. The co-driver speaks
+## through the system's text-to-speech, outside Godot's mixer, so his volume (with MASTER's) is handed to
+## tts_speak instead.
 ## The levels are kept in graphics.cfg [audio] (Game._load_graphics_settings / _save_graphics_settings).
 class_name AudioSettings
 extends RefCounted
@@ -14,14 +16,16 @@ const CHANNELS := [
 	{"key": "master", "name": "MASTER VOLUME", "buses": ["Master"]},
 	{"key": "engine", "name": "ENGINE", "buses": ["Engine"]},
 	{"key": "effects", "name": "EFFECTS", "buses": ["CarFx", "World"]},
+	{"key": "music", "name": "MUSIC", "buses": ["Music"]},
 	{"key": "voice", "name": "CO-DRIVER VOICE", "buses": []},
 ]
 ## Each bus and the bus it sends to, in creation order: a bus may only send to one before it.
-const BUSES := [["Car", "Master"], ["Engine", "Car"], ["CarFx", "Car"], ["World", "Master"]]
+const BUSES := [["Car", "Master"], ["Engine", "Car"], ["CarFx", "Car"], ["World", "Master"], ["Music", "Master"]]
 const STEPS := 10 ## 10 % a step
 const SILENT_DB := -80.0
+const DEFAULTS := {"master": 100, "engine": 100, "effects": 100, "music": 70, "voice": 100}
 
-static var levels := {"master": 100, "engine": 100, "effects": 100, "voice": 100} ## percent
+static var levels := DEFAULTS.duplicate() ## percent
 
 ## The picker's entries, index = level / 10.
 static func step_names() -> Array:
@@ -40,8 +44,11 @@ static func ensure_buses() -> void:
 			AudioServer.set_bus_name(i, pair[0])
 		AudioServer.set_bus_send(i, pair[1])
 
+static func default_level(key: String) -> int:
+	return int(DEFAULTS.get(key, 100))
+
 static func level(key: String) -> int:
-	return int(levels.get(key, 100))
+	return int(levels.get(key, default_level(key)))
 
 static func set_level(key: String, percent: int) -> void:
 	levels[key] = clampi(snappedi(percent, 100 / STEPS), 0, 100)
@@ -72,7 +79,8 @@ static func voice_volume(base: int) -> int:
 
 static func load_from(config: ConfigFile) -> void:
 	for ch in CHANNELS:
-		levels[ch.key] = clampi(snappedi(int(config.get_value("audio", ch.key + "_volume", 100)), 100 / STEPS), 0, 100)
+		var def_val := default_level(ch.key)
+		levels[ch.key] = clampi(snappedi(int(config.get_value("audio", ch.key + "_volume", def_val)), 100 / STEPS), 0, 100)
 
 static func save_to(config: ConfigFile) -> void:
 	for ch in CHANNELS:

@@ -31,6 +31,7 @@ const SUITES := [
 	"res://tests/test_car_panel_plates.gd",
 	"res://tests/test_driver.gd",
 	"res://tests/test_options.gd",
+	"res://tests/test_music_player.gd",
 	"res://tests/test_result_table.gd",
 	"res://tests/test_hud_stats_cache.gd",
 	"res://tests/test_dev_menu.gd",

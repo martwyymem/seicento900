@@ -1137,9 +1137,10 @@ func _build_water(root: Node3D) -> void:
 			var yb: float = ground_height(b.x, b.y) + 0.25
 			var q := [Vector3(a.x - side.x - c.x, ya, a.y - side.y - c.y), Vector3(a.x + side.x - c.x, ya, a.y + side.y - c.y),
 				Vector3(b.x + side.x - c.x, yb, b.y + side.y - c.y), Vector3(b.x - side.x - c.x, yb, b.y - side.y - c.y)]
-			var uvs := [Vector2(0.5, 0.5), Vector2(0.5, 0.5), Vector2(0.5, 0.5)]
-			_tri(st, [q[0], q[1], q[2]], uvs, Vector3.UP, Color.WHITE, Vector2.ZERO)
-			_tri(st, [q[0], q[2], q[3]], uvs, Vector3.UP, Color.WHITE, Vector2.ZERO)
+			var uvs_a := [Vector2(0.0, 0.5), Vector2(1.0, 0.5), Vector2(1.0, 0.5)]
+			var uvs_b := [Vector2(0.0, 0.5), Vector2(1.0, 0.5), Vector2(0.0, 0.5)]
+			_tri(st, [q[0], q[1], q[2]], uvs_a, Vector3.UP, Color.WHITE, Vector2.ZERO)
+			_tri(st, [q[0], q[2], q[3]], uvs_b, Vector3.UP, Color.WHITE, Vector2.ZERO)
 			any = true
 	if not any:
 		return
@@ -1149,6 +1150,8 @@ func _build_water(root: Node3D) -> void:
 	mat.set_shader_parameter("deep_color", Color("#1d3a3a"))
 	mat.set_shader_parameter("shallow_color", Color("#2e5048"))
 	mat.set_shader_parameter("choppy", 0.35)
+	world._wet_materials.append(mat)
+	world._water_materials.append(mat)
 	var inst := MeshInstance3D.new()
 	inst.name = "Water"
 	inst.mesh = st.commit()

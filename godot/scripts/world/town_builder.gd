@@ -1758,10 +1758,22 @@ func build_tunnels() -> void:
 	_add_mesh(group, mb.commit(), concrete, "Portals")
 	_add_mesh(group, lb.commit(), lamp_mat, "TunnelLamps", false)
 
-## Dark tunnel-style lining for building passages (tunnel=building_passage): underside ceiling at clear height, dark
-## concrete side walls covering the cut building face(s) below it, a thin portal lintel trim, and a warm ceiling light.
-## The upper building walls and roof above clear height are drawn by _building_meshes() with BUILDING_SHADER.
+## Architectural Polish kamienica passageway lining (tunnel=building_passage): deep recessed coffered soffit with
+## transverse ceiling beam ribs, projecting masonry portal header lintels with cornice & dark shadow reveal, solid
+## dressed-stone jamb pilasters flanking the portal openings on the cut walls, lower stone plinth/kerb trim along the
+## interior walls, and warm recessed bay lighting. Preserves clear height y_clear and never encroaches on the road.
 func _add_passage_linings(passages: Array, mb: MeshBatch, lb: MeshBatch, group: Node3D, face: Color, lining: Color) -> void:
+	var soffit_col := lining.darkened(0.45)
+	var beam_col := lining.darkened(0.22)
+	var beam_side_col := lining.darkened(0.32)
+	var wall_col := lining.lerp(face, 0.16)
+	var plinth_col := lining.darkened(0.20)
+	var plinth_cap_col := face.darkened(0.24)
+	var lintel_col := face.darkened(0.08)
+	var lintel_cap_col := face.lightened(0.06)
+	var reveal_col := lining.darkened(0.48)
+	var pilaster_col := face.darkened(0.14)
+	var pilaster_cap_col := face.darkened(0.04)
 	for p: Dictionary in passages:
 		var ring := TownMap._flat(p.get("ring", []))
 		if ring.size() < 3:
@@ -1769,6 +1781,7 @@ func _add_passage_linings(passages: Array, mb: MeshBatch, lb: MeshBatch, group: 
 		if ring_area(ring) > 0.0:
 			ring.reverse()
 		var y_clear := _passage_clear_y(p)
+		var y_soffit := y_clear + 0.09 # 9 cm coffer recess above y_clear so ribs & reveals sit cleanly at >= y_clear
 		var sides: Array = p.get("sides", [])
 		var rs: Array = p.get("rs", [])
 		# ceiling underside: follows the LoD2 roof outline when the bridge block uses LoD2 walls, else the strip ring,
@@ -1797,70 +1810,286 @@ func _add_passage_linings(passages: Array, mb: MeshBatch, lb: MeshBatch, group: 
 				var a := pl[tris[k]]
 				var b := pl[tris[k + 1]]
 				var c := pl[tris[k + 2]]
-				mb.flat_tri(Vector3(a.x, y_clear, a.y), Vector3(b.x, y_clear, b.y), Vector3(c.x, y_clear, c.y),
-					Vector3.DOWN, Vector2.ZERO, Vector2.ZERO, Vector2.ZERO, lining.darkened(0.3))
-		# dark lining along the cut side wall(s) below y_clear, 6 cm proud of the cut building face so it never z-fights
+				mb.flat_tri(Vector3(a.x, y_soffit, a.y), Vector3(b.x, y_soffit, b.y), Vector3(c.x, y_soffit, c.y),
+					Vector3.DOWN, Vector2.ZERO, Vector2.ZERO, Vector2.ZERO, soffit_col)
+		# cut side walls: warm dark masonry wall, lower stone plinth/kerb trim, upper soffit cornice, and solid masonry
+		# jamb pilasters inset along the cut wall flanking each portal opening (flush against wall, never narrowing street)
+		var long_ax := Vector2.ZERO
+		var best_side_ln := 0.0
 		for s in sides:
 			var a := Vector2(float(s[0]), float(s[1]))
 			var b := Vector2(float(s[2]), float(s[3]))
+			var ln := a.distance_to(b)
+			if ln < 0.2:
+				continue
+			var t := (b - a) / ln
+			if ln > best_side_ln:
+				best_side_ln = ln
+				long_ax = t
 			var in_n := Vector2(float(s[4]), float(s[5])).normalized()
-			var off := in_n * 0.06
-			var pa := a + off
-			var pb := b + off
-			var ya := map.ground(pa.x, pa.y) - 0.3
-			var yb := map.ground(pb.x, pb.y) - 0.3
 			var n3 := Vector3(in_n.x, 0.0, in_n.y)
-			mb.flat_quad(Vector3(pa.x, ya, pa.y), Vector3(pb.x, yb, pb.y), Vector3(pb.x, y_clear, pb.y),
-				Vector3(pa.x, y_clear, pa.y), n3, lining)
-			# close the 6 cm end returns at a and b
-			var t := (b - a).normalized()
-			mb.flat_quad(Vector3(a.x, ya, a.y), Vector3(pa.x, ya, pa.y), Vector3(pa.x, y_clear, pa.y),
-				Vector3(a.x, y_clear, a.y), Vector3(-t.x, 0.0, -t.y), lining.darkened(0.15))
-			mb.flat_quad(Vector3(pb.x, yb, pb.y), Vector3(b.x, yb, b.y), Vector3(b.x, y_clear, b.y),
-				Vector3(pb.x, y_clear, pb.y), Vector3(t.x, 0.0, t.y), lining.darkened(0.15))
-		# subtle dark concrete lintel band along the portal openings (matching the railway underpass frames)
+			var t3 := Vector3(t.x, 0.0, t.y)
+			var ga := map.ground(a.x, a.y)
+			var gb := map.ground(b.x, b.y)
+			var ya := ga - 0.3
+			var yb := gb - 0.3
+			var ypa := minf(ga + 0.72, y_clear - 0.6)
+			var ypb := minf(gb + 0.72, y_clear - 0.6)
+			# upper interior masonry wall (5 cm proud of cut face to avoid z-fighting)
+			var wa := a + in_n * 0.05
+			var wb := b + in_n * 0.05
+			mb.flat_quad(Vector3(wa.x, ypa, wa.y), Vector3(wb.x, ypb, wb.y), Vector3(wb.x, y_soffit, wb.y),
+				Vector3(wa.x, y_soffit, wa.y), n3, wall_col)
+			mb.flat_quad(Vector3(a.x, ypa, a.y), Vector3(wa.x, ypa, wa.y), Vector3(wa.x, y_soffit, wa.y),
+				Vector3(a.x, y_soffit, a.y), -t3, wall_col.darkened(0.18))
+			mb.flat_quad(Vector3(wb.x, ypb, wb.y), Vector3(b.x, ypb, b.y), Vector3(b.x, y_soffit, b.y),
+				Vector3(wb.x, y_soffit, wb.y), t3, wall_col.darkened(0.18))
+			# lower stone plinth / kerb trim along the wall base (9 cm proud, 72 cm high, stepped top cap)
+			var pa := a + in_n * 0.09
+			var pb := b + in_n * 0.09
+			mb.flat_quad(Vector3(pa.x, ya, pa.y), Vector3(pb.x, yb, pb.y), Vector3(pb.x, ypb, pb.y),
+				Vector3(pa.x, ypa, pa.y), n3, plinth_col)
+			mb.flat_quad(Vector3(wa.x, ypa, wa.y), Vector3(wb.x, ypb, wb.y), Vector3(pb.x, ypb, pb.y),
+				Vector3(pa.x, ypa, pa.y), Vector3.UP, plinth_cap_col)
+			mb.flat_quad(Vector3(a.x, ya, a.y), Vector3(pa.x, ya, pa.y), Vector3(pa.x, ypa, pa.y),
+				Vector3(a.x, ypa, a.y), -t3, plinth_col.darkened(0.15))
+			mb.flat_quad(Vector3(pb.x, yb, pb.y), Vector3(b.x, yb, b.y), Vector3(b.x, ypb, b.y),
+				Vector3(pb.x, ypb, pb.y), t3, plinth_col.darkened(0.15))
+			# upper interior frieze / cornice moulding meeting the coffered ceiling
+			var fa := a + in_n * 0.08
+			var fb := b + in_n * 0.08
+			var y_frieze := y_clear - 0.08
+			mb.flat_quad(Vector3(fa.x, y_frieze, fa.y), Vector3(fb.x, y_frieze, fb.y), Vector3(fb.x, y_soffit, fb.y),
+				Vector3(fa.x, y_soffit, fa.y), n3, face.darkened(0.32))
+			mb.flat_quad(Vector3(wa.x, y_frieze, wa.y), Vector3(wb.x, y_frieze, wb.y), Vector3(fb.x, y_frieze, fb.y),
+				Vector3(fa.x, y_frieze, fa.y), Vector3.DOWN, lining.darkened(0.42))
+			# solid masonry jamb pilasters flanking the portal openings at both ends of the cut wall
+			if ln >= 1.2:
+				var pw := minf(0.52, ln * 0.18)
+				for end_i in 2:
+					var s0 := -0.08 if end_i == 0 else ln - pw
+					var s1 := pw if end_i == 0 else ln + 0.08
+					var q0 := a + t * s0
+					var q1 := a + t * s1
+					var gp := map.ground((q0.x + q1.x) * 0.5, (q0.y + q1.y) * 0.5)
+					var y_pb := minf(gp + 0.76, y_clear - 0.56)
+					var y_cap0 := maxf(y_pb + 0.15, y_clear - 0.26)
+					# plinth base, dressed masonry shaft, and corbelled capital supporting the portal header
+					_add_passage_pilaster_tier(mb, q0, q1, in_n, t, gp - 0.3, y_pb, 0.13, plinth_col.lightened(0.05), plinth_cap_col)
+					_add_passage_pilaster_tier(mb, q0, q1, in_n, t, y_pb, y_cap0, 0.11, pilaster_col, pilaster_col.darkened(0.14))
+					_add_passage_pilaster_tier(mb, q0, q1, in_n, t, y_cap0, y_clear, 0.14, pilaster_cap_col, pilaster_cap_col.darkened(0.16), true)
+		# bold projecting architectural portal header lintels, upper cornice, central keystone & dark shadow reveal
 		var nr := ring.size()
+		var edge_cut: Array[bool] = []
+		var edge_out: Array[Vector2] = []
+		edge_cut.resize(nr)
+		edge_out.resize(nr)
 		for i in nr:
 			var a := ring[i]
 			var b := ring[(i + 1) % nr]
-			if a.distance_to(b) < 0.2:
+			var out2 := Vector2(-(b.y - a.y), b.x - a.x).normalized() if a.distance_to(b) >= 0.05 else Vector2.ZERO
+			edge_out[i] = out2
+			edge_cut[i] = out2 == Vector2.ZERO or _is_passage_cut_edge(a, b, out2, sides)
+		for i in nr:
+			if edge_cut[i]:
 				continue
-			var out2 := Vector2(-(b.y - a.y), b.x - a.x).normalized()
-			if _is_passage_cut_edge(a, b, out2, sides):
+			var a := ring[i]
+			var b := ring[(i + 1) % nr]
+			var elen := a.distance_to(b)
+			if elen < 0.2:
 				continue
-			var o := out2 * 0.03
-			var oa := a + o
-			var ob := b + o
-			mb.flat_quad(Vector3(oa.x, y_clear, oa.y), Vector3(ob.x, y_clear, ob.y),
-				Vector3(ob.x, y_clear + 0.22, ob.y), Vector3(oa.x, y_clear + 0.22, oa.y),
-				Vector3(out2.x, 0.0, out2.y), face.darkened(0.25))
-		# ceiling strip light and warm fill inside the passage
+			var out2 := edge_out[i]
+			var t := (b - a) / elen
+			var o3 := Vector3(out2.x, 0.0, out2.y)
+			var t3 := Vector3(t.x, 0.0, t.y)
+			var prev_cut := edge_cut[(i - 1 + nr) % nr]
+			var next_cut := edge_cut[(i + 1) % nr]
+			var ni := (i + 1) % nr
+			# 1. dark recessed shadow reveal tucked under the portal edge from y_clear up to y_soffit
+			var ra := a + _passage_portal_off(i, i, nr, edge_cut, edge_out, -0.26)
+			var rb := b + _passage_portal_off(ni, i, nr, edge_cut, edge_out, -0.26)
+			mb.flat_quad(Vector3(a.x, y_clear, a.y), Vector3(b.x, y_clear, b.y),
+				Vector3(rb.x, y_clear, rb.y), Vector3(ra.x, y_clear, ra.y), Vector3.DOWN, reveal_col)
+			mb.flat_quad(Vector3(rb.x, y_clear, rb.y), Vector3(ra.x, y_clear, ra.y),
+				Vector3(ra.x, y_soffit, ra.y), Vector3(rb.x, y_soffit, rb.y), -o3, lining.darkened(0.38))
+			if prev_cut:
+				mb.flat_quad(Vector3(a.x, y_clear, a.y), Vector3(ra.x, y_clear, ra.y),
+					Vector3(ra.x, y_soffit, ra.y), Vector3(a.x, y_soffit, a.y), -t3, reveal_col)
+			if next_cut:
+				mb.flat_quad(Vector3(rb.x, y_clear, rb.y), Vector3(b.x, y_clear, b.y),
+					Vector3(b.x, y_soffit, b.y), Vector3(rb.x, y_soffit, rb.y), t3, reveal_col)
+			# 2. projecting masonry portal header lintel beam (y_clear .. y_clear + 0.32, 16 cm proud)
+			var y_lin := y_clear + 0.32
+			var la := a + _passage_portal_off(i, i, nr, edge_cut, edge_out, 0.16)
+			var lb2 := b + _passage_portal_off(ni, i, nr, edge_cut, edge_out, 0.16)
+			mb.flat_quad(Vector3(la.x, y_clear, la.y), Vector3(lb2.x, y_clear, lb2.y),
+				Vector3(lb2.x, y_lin, lb2.y), Vector3(la.x, y_lin, la.y), o3, lintel_col)
+			mb.flat_quad(Vector3(a.x, y_clear, a.y), Vector3(b.x, y_clear, b.y),
+				Vector3(lb2.x, y_clear, lb2.y), Vector3(la.x, y_clear, la.y), Vector3.DOWN, face.darkened(0.32))
+			if prev_cut:
+				mb.flat_quad(Vector3(a.x, y_clear, a.y), Vector3(la.x, y_clear, la.y),
+					Vector3(la.x, y_lin, la.y), Vector3(a.x, y_lin, a.y), -t3, face.darkened(0.20))
+			if next_cut:
+				mb.flat_quad(Vector3(lb2.x, y_clear, lb2.y), Vector3(b.x, y_clear, b.y),
+					Vector3(b.x, y_lin, b.y), Vector3(lb2.x, y_lin, lb2.y), t3, face.darkened(0.20))
+			# 3. projecting upper lintel cornice / drip moulding (y_clear + 0.32 .. y_clear + 0.40, 21 cm proud)
+			var y_cor := y_clear + 0.40
+			var ca := a + _passage_portal_off(i, i, nr, edge_cut, edge_out, 0.21)
+			var cb := b + _passage_portal_off(ni, i, nr, edge_cut, edge_out, 0.21)
+			mb.flat_quad(Vector3(ca.x, y_lin, ca.y), Vector3(cb.x, y_lin, cb.y),
+				Vector3(cb.x, y_cor, cb.y), Vector3(ca.x, y_cor, ca.y), o3, lintel_cap_col)
+			mb.flat_quad(Vector3(a.x, y_cor, a.y), Vector3(b.x, y_cor, b.y),
+				Vector3(cb.x, y_cor, cb.y), Vector3(ca.x, y_cor, ca.y), Vector3.UP, face.lightened(0.10))
+			mb.flat_quad(Vector3(la.x, y_lin, la.y), Vector3(lb2.x, y_lin, lb2.y),
+				Vector3(cb.x, y_lin, cb.y), Vector3(ca.x, y_lin, ca.y), Vector3.DOWN, face.darkened(0.34))
+			if prev_cut:
+				mb.flat_quad(Vector3(a.x, y_lin, a.y), Vector3(ca.x, y_lin, ca.y),
+					Vector3(ca.x, y_cor, ca.y), Vector3(a.x, y_cor, a.y), -t3, face.darkened(0.16))
+			if next_cut:
+				mb.flat_quad(Vector3(cb.x, y_lin, cb.y), Vector3(b.x, y_lin, b.y),
+					Vector3(b.x, y_cor, b.y), Vector3(cb.x, y_cor, cb.y), t3, face.darkened(0.16))
+			# 4. central stone keystone block on portal spans >= 2.6 m (stays at >= y_clear, <= y_clear + 0.44 < eave)
+			if elen >= 2.6:
+				var km := (a + b) * 0.5
+				var ka := km - t * 0.22
+				var kb := km + t * 0.22
+				var ko := out2 * 0.23
+				var kfa := ka + ko
+				var kfb := kb + ko
+				var y_key := y_clear + 0.44
+				var key_col := face.lightened(0.04)
+				mb.flat_quad(Vector3(kfa.x, y_clear, kfa.y), Vector3(kfb.x, y_clear, kfb.y),
+					Vector3(kfb.x, y_key, kfb.y), Vector3(kfa.x, y_key, kfa.y), o3, key_col)
+				mb.flat_quad(Vector3(ka.x, y_key, ka.y), Vector3(kb.x, y_key, kb.y),
+					Vector3(kfb.x, y_key, kfb.y), Vector3(kfa.x, y_key, kfa.y), Vector3.UP, face.lightened(0.12))
+				mb.flat_quad(Vector3(ka.x, y_clear, ka.y), Vector3(kb.x, y_clear, kb.y),
+					Vector3(kfb.x, y_clear, kfb.y), Vector3(kfa.x, y_clear, kfa.y), Vector3.DOWN, face.darkened(0.32))
+				mb.flat_quad(Vector3(ka.x, y_clear, ka.y), Vector3(kfa.x, y_clear, kfa.y),
+					Vector3(kfa.x, y_key, kfa.y), Vector3(ka.x, y_key, ka.y), -t3, face.darkened(0.14))
+				mb.flat_quad(Vector3(kfb.x, y_clear, kfb.y), Vector3(kb.x, y_clear, kb.y),
+					Vector3(kb.x, y_key, kb.y), Vector3(kfb.x, y_key, kfb.y), t3, face.darkened(0.14))
+		# transverse structural ceiling beam ribs clipped cleanly inside ring, plus recessed bay strip lights
 		var cen := Vector2.ZERO
 		for q in ring:
 			cen += q
 		cen /= ring.size()
 		var rect := min_rect(ring)
-		var ax: Vector2 = rect[1] if not rect.is_empty() else Vector2.RIGHT
+		var ax: Vector2 = long_ax if long_ax.length_squared() > 0.5 else ((rect[1] as Vector2) if not rect.is_empty() else Vector2.RIGHT)
 		var ay := Vector2(-ax.y, ax.x)
-		var span: float = float(rect[2]) if not rect.is_empty() else 2.0
-		var ls := -maxf(span - 1.5, 0.0)
-		while ls <= maxf(span - 1.5, 0.0) + 0.01:
-			var lc := cen + ax * ls
+		var u_min := INF
+		var u_max := -INF
+		for q in ring:
+			var u := (q - cen).dot(ax)
+			u_min = minf(u_min, u)
+			u_max = maxf(u_max, u)
+		var span := (u_max - u_min) * 0.5
+		var rib_us: Array[float] = []
+		var rib_step := 2.4
+		var inner_len := (u_max - u_min) - 1.7
+		if inner_len >= 0.4:
+			var n_ribs := maxi(1, int(floor(inner_len / rib_step)) + 1)
+			var u_start := (u_min + u_max) * 0.5 - float(n_ribs - 1) * rib_step * 0.5
+			var rib_hw := 0.13
+			var ax3 := Vector3(ax.x, 0.0, ax.y)
+			var ay3 := Vector3(ay.x, 0.0, ay.y)
+			for ri in n_ribs:
+				var ru := u_start + float(ri) * rib_step
+				var sp0 := _passage_ring_span(ring, cen, ax, ay, ru - rib_hw)
+				var sp1 := _passage_ring_span(ring, cen, ax, ay, ru + rib_hw)
+				if sp0.x >= sp0.y or sp1.x >= sp1.y:
+					continue
+				var v0 := maxf(sp0.x, sp1.x) + 0.04
+				var v1 := minf(sp0.y, sp1.y) - 0.04
+				if v1 - v0 < 0.8:
+					continue
+				rib_us.append(ru)
+				var p00 := cen + ax * (ru - rib_hw) + ay * v0
+				var p01 := cen + ax * (ru - rib_hw) + ay * v1
+				var p11 := cen + ax * (ru + rib_hw) + ay * v1
+				var p10 := cen + ax * (ru + rib_hw) + ay * v0
+				mb.flat_quad(Vector3(p00.x, y_clear, p00.y), Vector3(p01.x, y_clear, p01.y),
+					Vector3(p11.x, y_clear, p11.y), Vector3(p10.x, y_clear, p10.y), Vector3.DOWN, beam_col)
+				mb.flat_quad(Vector3(p00.x, y_clear, p00.y), Vector3(p01.x, y_clear, p01.y),
+					Vector3(p01.x, y_soffit, p01.y), Vector3(p00.x, y_soffit, p00.y), -ax3, beam_side_col)
+				mb.flat_quad(Vector3(p11.x, y_clear, p11.y), Vector3(p10.x, y_clear, p10.y),
+					Vector3(p10.x, y_soffit, p10.y), Vector3(p11.x, y_soffit, p11.y), ax3, beam_side_col)
+				mb.flat_quad(Vector3(p10.x, y_clear, p10.y), Vector3(p00.x, y_clear, p00.y),
+					Vector3(p00.x, y_soffit, p00.y), Vector3(p10.x, y_soffit, p10.y), -ay3, beam_side_col)
+				mb.flat_quad(Vector3(p01.x, y_clear, p01.y), Vector3(p11.x, y_clear, p11.y),
+					Vector3(p11.x, y_soffit, p11.y), Vector3(p01.x, y_soffit, p01.y), ay3, beam_side_col)
+		# ceiling strip lights tucked cleanly into the recessed coffer bays between ribs, plus warm interior fill
+		var lamp_us: Array[float] = []
+		if rib_us.size() >= 2:
+			for ri in rib_us.size() - 1:
+				lamp_us.append((rib_us[ri] + rib_us[ri + 1]) * 0.5)
+		else:
+			lamp_us.append((u_min + u_max) * 0.5)
+		for lu in lamp_us:
+			var lsp := _passage_ring_span(ring, cen, ax, ay, lu)
+			var vc := (lsp.x + lsp.y) * 0.5 if lsp.x < lsp.y else 0.0
+			var lc := cen + ax * lu + ay * vc
 			var p0 := lc - ax * 0.2 - ay * 0.45
 			var p1 := lc + ax * 0.2 - ay * 0.45
 			var p2 := lc + ax * 0.2 + ay * 0.45
 			var p3 := lc - ax * 0.2 + ay * 0.45
-			lb.flat_quad(Vector3(p0.x, y_clear - 0.03, p0.y), Vector3(p1.x, y_clear - 0.03, p1.y),
-				Vector3(p2.x, y_clear - 0.03, p2.y), Vector3(p3.x, y_clear - 0.03, p3.y), Vector3.DOWN, Color.WHITE)
-			ls += 3.2
+			lb.flat_quad(Vector3(p0.x, y_soffit - 0.015, p0.y), Vector3(p1.x, y_soffit - 0.015, p1.y),
+				Vector3(p2.x, y_soffit - 0.015, p2.y), Vector3(p3.x, y_soffit - 0.015, p3.y), Vector3.DOWN, Color.WHITE)
 		var light := OmniLight3D.new()
 		light.name = "PassageLight"
 		light.light_color = Color(1.0, 0.86, 0.6)
-		light.light_energy = 1.2
+		light.light_energy = 1.4
 		light.omni_range = maxf(span, 4.0) + 5.0
 		light.shadow_enabled = false
 		light.position = Vector3(cen.x, y_clear - 0.45, cen.y)
 		group.add_child(light)
+
+## Mitred offset vector for a portal header/reveal vertex meeting another non-cut edge, or straight normal at a cut wall.
+static func _passage_portal_off(vi: int, edge_i: int, nr: int, edge_cut: Array[bool], edge_out: Array[Vector2], dist: float) -> Vector2:
+	var other_i := (vi - 1 + nr) % nr if vi == edge_i else (edge_i + 1) % nr
+	var n0 := edge_out[edge_i]
+	if edge_cut[other_i]:
+		return n0 * dist
+	var n1 := edge_out[other_i]
+	var dot := n0.dot(n1)
+	if dot < -0.75:
+		return n0 * dist
+	var m := (n0 + n1) * (dist / maxf(0.5, 1.0 + dot))
+	var cap := absf(dist) * 1.55
+	return m.normalized() * cap if m.length() > cap else m
+
+## One masonry tier of a passage jamb pilaster projecting `depth` m along `in_n` from segment q0..q1.
+static func _add_passage_pilaster_tier(mb: MeshBatch, q0: Vector2, q1: Vector2, in_n: Vector2, t: Vector2,
+		y0: float, y1: float, depth: float, col: Color, side_col: Color, cap_bottom := false) -> void:
+	if y1 <= y0 + 0.01:
+		return
+	var f0 := q0 + in_n * depth
+	var f1 := q1 + in_n * depth
+	var n3 := Vector3(in_n.x, 0.0, in_n.y)
+	var t3 := Vector3(t.x, 0.0, t.y)
+	mb.flat_quad(Vector3(f0.x, y0, f0.y), Vector3(f1.x, y0, f1.y), Vector3(f1.x, y1, f1.y), Vector3(f0.x, y1, f0.y), n3, col)
+	mb.flat_quad(Vector3(q0.x, y0, q0.y), Vector3(f0.x, y0, f0.y), Vector3(f0.x, y1, f0.y), Vector3(q0.x, y1, q0.y), -t3, side_col)
+	mb.flat_quad(Vector3(f1.x, y0, f1.y), Vector3(q1.x, y0, q1.y), Vector3(q1.x, y1, q1.y), Vector3(f1.x, y1, f1.y), t3, side_col)
+	mb.flat_quad(Vector3(q0.x, y1, q0.y), Vector3(q1.x, y1, q1.y), Vector3(f1.x, y1, f1.y), Vector3(f0.x, y1, f0.y), Vector3.UP, col.lightened(0.08))
+	if cap_bottom:
+		mb.flat_quad(Vector3(q0.x, y0, q0.y), Vector3(q1.x, y0, q1.y), Vector3(f1.x, y0, f1.y), Vector3(f0.x, y0, f0.y), Vector3.DOWN, col.darkened(0.28))
+
+## Transverse interval [v_lo, v_hi] along `cross` where the line `origin + axis * u + cross * v` lies inside `ring`.
+static func _passage_ring_span(ring: PackedVector2Array, origin: Vector2, axis: Vector2, cross: Vector2, u: float) -> Vector2:
+	var p0 := origin + axis * u
+	var hits: Array[float] = []
+	var n := ring.size()
+	for i in n:
+		var a := ring[i] - p0
+		var b := ring[(i + 1) % n] - p0
+		var ua := a.dot(axis)
+		var ub := b.dot(axis)
+		if (ua <= 0.0 and ub > 0.0) or (ub <= 0.0 and ua > 0.0):
+			var frac := -ua / (ub - ua)
+			hits.append(lerpf(a.dot(cross), b.dot(cross), frac))
+	if hits.size() < 2:
+		return Vector2(1.0, -1.0)
+	hits.sort()
+	return Vector2(hits[0], hits[hits.size() - 1])
 
 # ============================================================================================ buildings
 

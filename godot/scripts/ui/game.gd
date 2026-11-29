@@ -193,6 +193,8 @@ var _player_input := Race.PlayerInput.new() ## reused every frame instead of all
 # Audio
 var audio: RaceAudio
 var world_audio: WorldAudio ## everything else the race sounds like (it follows the race on its own)
+var music_player: MusicPlayer ## in-game soundtrack radio & NOW PLAYING HUD toast
+var radio_station := "all" ## persisted radio station key (MusicPlayer.STATIONS)
 
 # 3D World View
 var world_view: Node3D
@@ -263,6 +265,7 @@ var resolution_note: Label
 var aspect_picker: MenuSelector
 var hud_width_picker: MenuSelector
 var audio_pickers := {} ## AudioSettings channel key -> its volume picker
+var radio_station_picker: MenuSelector
 var graphics_resolution := AUTO_RESOLUTION ## Options → Resolution: AUTO_RESOLUTION (the default), ZERO native
 var graphics_aspect := 0 ## index into ASPECTS
 var _resolution_choices: Array[Vector2i] = [] ## what resolution_picker's entries stand for
@@ -501,6 +504,7 @@ func _ready() -> void:
 	_apply_layout_safe_zone()
 	Input.joy_connection_changed.connect(_on_joy_connection_changed)
 	_show_home()
+	_sync_music_state(true)
 	_fit_3d_views.call_deferred()
 
 func _on_joy_connection_changed(_device: int, _connected: bool) -> void:
@@ -555,6 +559,30 @@ func _build_audio() -> void:
 	add_child(audio)
 	world_audio = WorldAudio.new(self)
 	add_child(world_audio)
+	music_player = MusicPlayer.new()
+	music_player.auto_start = false
+	add_child(music_player)
+
+## Keeps MusicPlayer ducking (menus, pause, co-driver TTS) and mute synced with game state.
+func _sync_music_state(immediate := false) -> void:
+	if not is_instance_valid(music_player):
+		return
+	var in_world := open_world != null and open_world.active
+	var world_overlay := in_world and (open_world._setup_open() or (open_world.hud != null and open_world.hud.map_open))
+	var in_menu := (is_instance_valid(menu_tint) and menu_tint.visible) \
+		or (is_instance_valid(result_panel) and result_panel.visible) \
+		or world_overlay
+	var is_paused := paused or (in_world and open_world.paused)
+	var tts_speaking := DisplayServer.get_name() != "headless" \
+		and DisplayServer.has_feature(DisplayServer.FEATURE_TEXT_TO_SPEECH) \
+		and DisplayServer.tts_is_speaking()
+	music_player.set_ducked(in_menu, "menu")
+	music_player.set_ducked(is_paused, "pause")
+	music_player.set_ducked(tts_speaking, "voice")
+	if is_instance_valid(audio):
+		music_player.set_muted(audio.muted)
+	if immediate:
+		music_player.snap_ducking()
 
 ## Battery and heat: the 3D view is only rendered while somebody can see it change. Behind the opaque front-end
 ## pages it is off; while paused or on the results screen it draws a few more frames and then keeps its last
@@ -589,6 +617,7 @@ func _process(delta: float) -> void:
 	_pump_track_prefetch()
 	_pump_track_rush()
 	_sync_rendering()
+	_sync_music_state()
 	if _starting:
 		return
 	if not race:
@@ -3549,11 +3578,16 @@ func _build_options_page() -> void:
 		picker.select(AudioSettings.level(ch.key) / 10)
 		picker.item_selected.connect(_on_volume_selected.bind(ch.key))
 		audio_pickers[ch.key] = picker
-	var audio_note := _label("Off mutes a sound; 100% is the full mix. M mutes everything in a race.", 14, MUTED)
+	if volume_row == null or volume_row.get_child_count() == 3:
+		volume_row = HBoxContainer.new()
+		volume_row.add_theme_constant_override("separation", 22)
+		column.add_child(volume_row)
+	radio_station_picker = _option_field(volume_row, "RADIO STATION", MusicPlayer.STATION_NAMES)
+	radio_station_picker.select(MusicPlayer.station_index(radio_station))
+	radio_station_picker.item_selected.connect(_on_radio_station_selected)
+	var audio_note := _label("Off mutes a sound; 100% is the full mix. M mutes everything in a race. N skips track, Shift+N switches station.", 14, MUTED)
 	audio_note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	audio_note.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	audio_note.size_flags_stretch_ratio = 2.0
-	volume_row.add_child(audio_note)
+	column.add_child(audio_note)
 	_menu_rule(column)
 	_field_label(column, "CO-DRIVER")
 	var codriver_row := HBoxContainer.new()
@@ -3907,6 +3941,8 @@ func _apply_layout_safe_zone() -> void:
 		hud._layout()
 	if open_world != null and is_instance_valid(open_world.hud):
 		open_world.hud._layout()
+	if is_instance_valid(music_player):
+		music_player.layout_toast()
 
 ## Auto: the canvas expands to the window's shape. A ratio: the canvas takes that shape (at least 1600×900, as
 ## Auto would lay it out in such a window) and the window letterboxes or pillarboxes it with black bars.
@@ -3926,6 +3962,12 @@ static func aspect_canvas(ratio: float) -> Vector2i:
 
 func _on_volume_selected(index: int, key: String) -> void:
 	AudioSettings.set_level(key, index * 10)
+	_save_graphics_settings()
+
+func _on_radio_station_selected(index: int) -> void:
+	radio_station = MusicPlayer.station_key_at(index)
+	if is_instance_valid(music_player):
+		music_player.set_station(radio_station, true)
 	_save_graphics_settings()
 
 ## The interface follows the window size on its own; this scales it further on top.
@@ -4031,6 +4073,7 @@ func _load_graphics_settings() -> void:
 		if is_instance_valid(hud_width_picker):
 			hud_width_picker.select(HudLayout.hud_width)
 		AudioSettings.load_from(config)
+		radio_station = MusicPlayer.normalize_station(str(config.get_value("audio", "radio_station", "all")))
 		codriver_voice = bool(config.get_value("audio", "co_driver_voice", true))
 		control_hints = bool(config.get_value("graphics", "control_hints", false))
 		graphics_retro_mode = clampi(int(config.get_value("graphics", "retro_mode", 0)), 0, RetroPipeline.MODE_NAMES.size() - 1)
@@ -4058,6 +4101,10 @@ func _load_graphics_settings() -> void:
 	_apply_aspect()
 	_apply_layout_safe_zone()
 	AudioSettings.apply()
+	if is_instance_valid(music_player):
+		music_player.set_station(radio_station, false)
+	if is_instance_valid(radio_station_picker):
+		radio_station_picker.select(MusicPlayer.station_index(radio_station))
 	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED if graphics_vsync else DisplayServer.VSYNC_DISABLED)
 	_apply_upscaling()
 
@@ -4126,6 +4173,7 @@ func _save_graphics_settings() -> void:
 	config.set_value("graphics", "aspect", graphics_aspect)
 	HudLayout.save_to(config)
 	AudioSettings.save_to(config)
+	config.set_value("audio", "radio_station", radio_station)
 	config.set_value("audio", "co_driver_voice", codriver_voice)
 	config.set_value("graphics", "control_hints", control_hints)
 	config.set_value("graphics", "retro_mode", graphics_retro_mode)
@@ -4548,6 +4596,7 @@ func _set_paused(on: bool) -> void:
 		pause_buttons[0].grab_focus()
 	else:
 		get_viewport().gui_release_focus()
+	_sync_music_state()
 
 func _pause_action(act: String) -> void:
 	match act:
@@ -4747,6 +4796,8 @@ func _exit_tree() -> void:
 	if race:
 		race.dispose()
 		race = null
+	if is_instance_valid(music_player):
+		music_player.stop_and_release()
 
 func _notification(what: int) -> void:
 	# keep what the bots learned if the window is closed mid-race
@@ -6574,9 +6625,17 @@ func _unhandled_key_input(event: InputEvent) -> void:
 	if not race:
 		if not down:
 			return
-		var typing_in := get_viewport().gui_get_focus_owner() as LineEdit
-		if typing_in != null and typing_in.is_editing():
+		if _is_text_input_focused():
 			return # Backspace in a text field the field did not need (nothing left to delete) must not leave the page
+		if open_world != null and open_world.active:
+			if not open_world.paused and not open_world._setup_open() \
+					and not (open_world.hud != null and open_world.hud.map_open) \
+					and open_world.cutscene == null \
+					and not event.ctrl_pressed and not event.meta_pressed and not event.alt_pressed \
+					and (event.physical_keycode == KEY_N or event.keycode == KEY_N):
+				_handle_radio_key(event.shift_pressed)
+				get_viewport().set_input_as_handled()
+			return
 		if active_menu_page == "home":
 			match event.keycode:
 				KEY_LEFT, KEY_A, KEY_UP, KEY_W:
@@ -6631,6 +6690,11 @@ func _unhandled_key_input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()
 		return
 	if skipping or race.phase == "finished":
+		return
+	if (event.physical_keycode == KEY_N or event.keycode == KEY_N) and not _is_text_input_focused() \
+			and not event.ctrl_pressed and not event.meta_pressed and not event.alt_pressed:
+		_handle_radio_key(event.shift_pressed)
+		get_viewport().set_input_as_handled()
 		return
 	match event.physical_keycode:
 		KEY_BACKSPACE:
@@ -6731,9 +6795,31 @@ func _toggle_ghost() -> void:
 	if race and note != "":
 		race.log_event(note, "info")
 
+func _is_text_input_focused() -> bool:
+	var owner := get_viewport().gui_get_focus_owner()
+	if owner is LineEdit:
+		return (owner as LineEdit).is_editing()
+	return owner is TextEdit
+
+func _handle_radio_key(cycle_station_mode: bool) -> void:
+	if not is_instance_valid(music_player):
+		return
+	var prev_station := music_player.station
+	if cycle_station_mode:
+		music_player.cycle_station(1)
+	else:
+		music_player.next_track(1)
+	if music_player.station != prev_station:
+		radio_station = music_player.station
+		if is_instance_valid(radio_station_picker):
+			radio_station_picker.select(MusicPlayer.station_index(radio_station))
+		_save_graphics_settings()
+
 func _toggle_mute() -> void:
 	if is_instance_valid(audio):
 		audio.toggle_mute()
+		if is_instance_valid(music_player):
+			music_player.set_muted(audio.muted)
 
 func _toggle_pause() -> void:
 	_set_paused(not paused)
