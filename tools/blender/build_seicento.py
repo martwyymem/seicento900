@@ -865,25 +865,25 @@ def build_details(body):
 		pj, pj_all = pj_body, pj
 		# Headlamps: the long rounded lamp on each nose corner with the amber indicator at its outer end
 		hp = corner_proj(0.30, 0.62, side, False)
-		pj.star(mb, HEADLAMP, hp, "Gasket", offset=0.003, rings=2, samples=3, skirt=0.0)
-		inner = [(lerp(u, 21.0, 0.06), lerp(v, _hv(0.628), 0.12)) for u, v in HEADLAMP]
+		pj.star(mb, HEADLAMP, hp, "Gasket", offset=0.0025, rings=2, samples=3, skirt=0.0)
+		inner = [(lerp(u, 21.0, 0.02), lerp(v, _hv(0.628), 0.04)) for u, v in HEADLAMP]
 		pj.star(mb, inner, hp, "Headlight", offset=0.006, bulge=0.006, rings=3, samples=3, skirt=0.0)
-		pj.star(mb, [(lerp(u, 43.0, 0.1), lerp(v, _hv(0.63), 0.12)) for u, v in HEAD_AMBER], hp, "Indicator",
+		pj.star(mb, [(lerp(u, 43.0, 0.06), lerp(v, _hv(0.63), 0.06)) for u, v in HEAD_AMBER], hp, "Indicator",
 			offset=0.0105, rings=2, samples=3, skirt=0.0)
 		# the round main-beam reflector glinting through the lens
 		lamp_bulb(mb, pj, hp, 10.0, _hv(0.628), 0.034, "LampClear")
 		# the clear polycarbonate lens over the whole lamp
-		pj.star(mb, [(lerp(u, 21.0, 0.03), lerp(v, _hv(0.628), 0.06)) for u, v in HEADLAMP], hp, "LampGlass",
+		pj.star(mb, [(lerp(u, 21.0, 0.01), lerp(v, _hv(0.628), 0.02)) for u, v in HEADLAMP], hp, "LampGlass",
 			offset=0.0135, bulge=0.009, rings=3, samples=3, skirt=0.0)
 
 		# Tail lamps: horizontal, wrapping round the rear corners on the bumper ledge; two round clear lenses
 		tp = corner_proj(0.30, 2.85, side, True)
-		pj.star(mb, TAILLAMP, tp, "Gasket", offset=0.003, rings=2, samples=3, skirt=0.0)
-		pj.star(mb, [(lerp(u, 26.0, 0.05), lerp(v, 0.69, 0.12)) for u, v in TAILLAMP], tp, "Taillight",
-			offset=0.006, bulge=0.005, rings=3, samples=3, skirt=0.0)
+		pj.star(mb, TAILLAMP, tp, "Gasket", offset=0.002, rings=2, samples=3, skirt=0.0)
+		pj.star(mb, [(lerp(u, 26.0, 0.015), lerp(v, 0.69, 0.03)) for u, v in TAILLAMP], tp, "Taillight",
+			offset=0.006, bulge=0.006, rings=3, samples=3, skirt=0.0)
 		for cu in (9.0, 21.0):
 			lamp_bulb(mb, pj, tp, cu, 0.69, 0.04, "TailBulb")
-		pj.star(mb, [(lerp(u, 26.0, 0.03), lerp(v, 0.69, 0.06)) for u, v in TAILLAMP], tp, "TailGlass",
+		pj.star(mb, [(lerp(u, 26.0, 0.008), lerp(v, 0.69, 0.015)) for u, v in TAILLAMP], tp, "TailGlass",
 			offset=0.0135, bulge=0.009, rings=3, samples=3, skirt=0.0)
 
 		pj = pj_all
@@ -949,17 +949,9 @@ def build_details(body):
 	mb.tube(loc_tow + Vector((0, 0.01, 0)), loc_tow + Vector((0, -0.05, 0)), 0.012, "TowHook", segs=8)
 	mb.ring(loc_tow + Vector((0, -0.05, 0)), 0.02, 0.034, "TowHook", normal=(0, 1, 0), segs=16)
 
-	# Tailgate: shut lines beside the lamps, lock, FIAT lettering and the Seicento script
-	for x in (-0.31, 0.31):
-		pj.strip(mb, x + 0.003, x - 0.003, 0.635, 0.955, 1, 12, rear_proj, "Trim", offset=0.0015)
-	pj.star(mb, ellipse(0.0, 0.80, 0.016, 0.016, 12), rear_proj, "Trim", offset=0.002, rings=1, samples=1)
-	pj.star(mb, ellipse(0.0, 0.80, 0.010, 0.010, 10), rear_proj, "Chrome", offset=0.004, rings=1, samples=1)
-	pj.star(mb, rounded_rect(-0.27, -0.15, 0.742, 0.764, 0.004), rear_proj, "Chrome", offset=0.003, rings=1,
-		samples=2)
-	pj.star(mb, rounded_rect(-0.265, -0.155, 0.746, 0.760, 0.003), rear_proj, "BadgeBlue", offset=0.0042, rings=1,
-		samples=2)
-	pj.star(mb, rounded_rect(0.17, 0.30, 0.836, 0.852, 0.006), rear_proj, "Chrome", offset=0.003, rings=1,
-		samples=2)
+	# Tailgate: lock barrel (boot seam is already cut cleanly by split_damage_parts)
+	pj.star(mb, ellipse(0.0, 0.80, 0.015, 0.015, 12), rear_proj, "Trim", offset=0.002, rings=1, samples=1)
+	pj.star(mb, ellipse(0.0, 0.80, 0.009, 0.009, 10), rear_proj, "Chrome", offset=0.004, rings=1, samples=1)
 	# Rear competition tow eye under the bumper
 	mb.tube(bl(-0.35, LENGTH - 0.05, 0.25), bl(-0.35, LENGTH + 0.03, 0.25), 0.012, "TowHook", segs=8)
 	mb.ring(bl(-0.35, LENGTH + 0.03, 0.25), 0.020, 0.034, "TowHook", normal=(0, 1, 0), segs=16)

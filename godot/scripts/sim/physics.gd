@@ -17,11 +17,11 @@ const G := 9.81 ## gravity, m/s²
 # SURF_DIRT and SURF_GRAVEL_ROAD stay adjacent (world_audio indexes by surf - SURF_DIRT).
 enum { SURF_TRACK, SURF_ASPHALT, SURF_GRASS, SURF_GRAVEL, SURF_COBBLE, SURF_DIRT, SURF_GRAVEL_ROAD }
 const COBBLE_GRIP := 0.85 ## grip of cobbled/sett road; the one tunable, same for the player and the AI
-const SURF_GRIP := [1.0, 0.9, 0.5, 0.42, COBBLE_GRIP, 0.72, 0.62]
-const SURF_DRAG := [0.0, 0.004, 0.07, 0.22, 0.004, 0.015, 0.03]
+static var SURF_GRIP := PackedFloat64Array([1.0, 0.9, 0.5, 0.42, COBBLE_GRIP, 0.72, 0.62])
+static var SURF_DRAG := PackedFloat64Array([0.0, 0.004, 0.07, 0.22, 0.004, 0.015, 0.03])
 ## Factor on the steering limit (max_steer) when the front wheels are on the surface: on a loose road the
 ## driver needs more lock for the slip angles the surface asks for and to catch a slide.
-const SURF_STEER := [1.0, 1.0, 1.0, 1.0, 1.0, 1.1, 1.15]
+static var SURF_STEER := PackedFloat64Array([1.0, 1.0, 1.0, 1.0, 1.0, 1.1, 1.15])
 
 # Magic Formula curves, normalised to a peak of 1. Longitudinal in slip ratio, lateral in slip angle.
 const TX_B := 16.0
@@ -301,12 +301,15 @@ func step(car: RaceCar, input: Controls, env: Env, dt: float) -> void:
 	# wheels' surface sets how much lock the driver gets
 	var surf := _surf
 	var drag := _drag
+	var surf_grip := SURF_GRIP
+	var surf_drag := SURF_DRAG
+	var surf_steer := SURF_STEER
 	var ch0 := cos(car.heading)
 	var sh0 := sin(car.heading)
 	for i in 4:
 		surf[i] = env.surface.call(car.x + WX[i] * ch0 - WY[i] * sh0, car.y + WX[i] * sh0 + WY[i] * ch0)
-		drag[i] = crr + SURF_DRAG[surf[i]] * offroad
-	var steer_k: float = (SURF_STEER[surf[0]] + SURF_STEER[surf[1]]) * 0.5
+		drag[i] = crr + surf_drag[surf[i]] * offroad
+	var steer_k: float = (surf_steer[surf[0]] + surf_steer[surf[1]]) * 0.5
 	var dh := env.drift_handling
 	var dh_on := dh > 0.0 and v0 > DH_MIN_SPEED
 	var delta := input.steer * (steer_limit(car, input.steer, env.mu, steer_k, dh) if dh_on else max_steer(v0, env.mu, steer_k))
@@ -399,7 +402,7 @@ func step(car: RaceCar, input: Controls, env: Env, dt: float) -> void:
 			vl[i] = wx * cd[i] + wy * sd[i]
 			vt[i] = -wx * sd[i] + wy * cd[i]
 			var sens := clampf(1.0 - load_sens * (fz[i] / fz0 - 1.0), 0.75, 1.15)
-			mu[i] = env_mu * grip_k * SURF_GRIP[surf[i]] * sens
+			mu[i] = env_mu * grip_k * surf_grip[surf[i]] * sens
 			if i >= 2:
 				mu[i] *= hb_grip * rear_grip
 

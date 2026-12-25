@@ -28,9 +28,9 @@ static func pursuit_steer(phys: Physics, tr: Track, car: RaceCar, mu: float, off
 	if err:
 		err_d = err.d * minf(1.0, err.get("age", 1e9) / Race.ERR_RAMP)
 	var dl := clampf(tr.sample(tr.RLD, sl) + offs + err_d, -lim, lim)
-	var p := tr.pos(sl, dl)
-	var dx := p[0] - car.x
-	var dy := p[1] - car.y
+	tr.pos_into(sl, dl)
+	var dx := tr.pos_x - car.x
+	var dy := tr.pos_y - car.y
 	var lx := dx * ch + dy * sh
 	var ly := -dx * sh + dy * ch
 	var kap := 2.0 * ly / maxf(1.0, lx * lx + ly * ly)
@@ -47,8 +47,8 @@ static func line_steer(phys: Physics, tr: Track, car: RaceCar, mu: float, steer_
 	return pursuit_steer(phys, tr, car, mu, 0.0, null, steer_mu, steer_k)
 
 ## tg: {vT (speed wanted here, traffic included), dT (lateral target), K (profile scale), err (a mistake in
-## progress)}. Fills and returns out.
-static func control(phys: Physics, tr: Track, car: RaceCar, tg: Dictionary, mu: float, out: Physics.Controls, steer_mu := -1.0, steer_k := 1.0) -> Physics.Controls:
+## progress), rl (racing line offset at car.s)}. Accepts Race.TgtOut or Dictionary. Fills and returns out.
+static func control(phys: Physics, tr: Track, car: RaceCar, tg, mu: float, out: Physics.Controls, steer_mu := -1.0, steer_k := 1.0) -> Physics.Controls:
 	var ch := cos(car.heading)
 	var sh := sin(car.heading)
 	var v := maxf(0.0, car.vx * ch + car.vy * sh)
@@ -57,16 +57,19 @@ static func control(phys: Physics, tr: Track, car: RaceCar, tg: Dictionary, mu: 
 	# ---- speed: the target here, and never so fast that the braking for what's ahead can't be made
 	var aB := 0.86 * mu * G * (1.35 if err and err.kind == "late" else 1.0)
 	var v_ref: float = tg.vT
+	var v_ref2 := v_ref * v_ref if v_ref > 0.0 else -1.0
+	var v_cut := v * v + 400.0
 	var lead := v * 0.12
 	var K: float = tg.K
 	var prof := car.prof if not car.prof.is_empty() else tr.PROF # the car's own class (Race.make_car)
 	var x := 5
 	while x < 140:
 		var va := tr.sample(prof, car.s + lead + x) * K
-		var lim := sqrt(va * va + 2.0 * aB * x)
-		if lim < v_ref:
-			v_ref = lim
-		if va * va + 2.0 * aB * x > v * v + 400.0:
+		var sq := va * va + 2.0 * aB * x
+		if sq < v_ref2:
+			v_ref = sqrt(sq)
+			v_ref2 = v_ref * v_ref
+		if sq > v_cut:
 			break
 		x += 5
 	var e := v_ref - v
@@ -84,7 +87,7 @@ static func control(phys: Physics, tr: Track, car: RaceCar, tg: Dictionary, mu: 
 		throttle *= clampf(1.6 - (under - 1.08) * 4.0, 0.2, 1.0)
 
 	# ---- steering
-	var rl := tr.sample(tr.RLD, car.s)
+	var rl: float = tg.rl if (tg is Race.TgtOut or (tg is Dictionary and tg.has("rl"))) else tr.sample(tr.RLD, car.s)
 	out.throttle = throttle
 	out.brake = brake
 	out.steer = pursuit_steer(phys, tr, car, mu, tg.dT - rl, err, steer_mu, steer_k)

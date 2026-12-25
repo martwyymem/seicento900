@@ -25,7 +25,7 @@ const PRESETS := {
 	# extents, the rear track; "reach": the culling box, as the cloud is left far behind a car at speed)
 	"smoke": {"amount": 150, "life": 3.6, "color": Color(0.9, 0.91, 0.93, 0.5), "speed": Vector2(0.8, 2.4), "up": 0.45, "gravity": -0.4, "drag": 1.0, "scale": Vector2(0.9, 1.4), "grow": 4.4, "spread": 50.0, "inherit": 0.3,
 		"wind": Vector3(1.1, 0.0, 0.65), "box": Vector3(0.72, 0.05, 0.22), "reach": 70.0, "fast_in": true,
-		"offset": Vector3(0.0, 0.4, 0.0), "soft": 0.3, "cam_fade": 1.6},
+		"offset": Vector3(0.0, 0.14, 0.0), "soft": 0.3, "cam_fade": 1.6},
 	"splash": {"amount": 30, "life": 0.7, "color": Color(0.72, 0.84, 0.91, 0.5), "speed": Vector2(2.0, 5.5), "up": 0.7, "gravity": 8.0, "drag": 2.0, "scale": Vector2(0.08, 0.16), "grow": 1.4, "spread": 38.0, "inherit": 0.25},
 	"spray": {"amount": 36, "life": 0.9, "color": Color(0.82, 0.88, 0.93, 0.32), "speed": Vector2(2.0, 5.0), "up": 0.38, "gravity": 1.5, "drag": 1.6, "scale": Vector2(0.12, 0.25), "grow": 2.0, "spread": 24.0, "inherit": 0.3},
 	"exhaust": {"amount": 12, "life": 1.0, "color": Color(0.7, 0.72, 0.74, 0.19), "speed": Vector2(0.2, 0.7), "up": 0.08, "gravity": -0.4, "drag": 0.6, "scale": Vector2(0.07, 0.13), "grow": 1.4, "spread": 10.0},
@@ -35,9 +35,12 @@ const PRESETS := {
 	"fog_wisp": {"amount": 12, "life": 5.0, "color": Color(0.8, 0.86, 0.9, 0.15), "speed": Vector2(0.08, 0.35), "up": 0.06, "gravity": -0.04, "drag": 0.08, "scale": Vector2(0.5, 0.9), "grow": 1.8, "spread": 180.0}
 }
 
+const PUFF_NOISE_SIZE := 128
+
 static var _materials: Dictionary = {}
 static var _meshes: Dictionary = {}
 static var _pools: Dictionary = {}
+static var _noise_tex: ImageTexture = null
 static var _current_ambient := Vector3(0.52, 0.56, 0.62)
 static var _current_sun := Vector3(1.0, 0.95, 0.88)
 static var _current_sun_dir := Vector3(0.42, 0.78, 0.46)
@@ -109,7 +112,86 @@ static func _new_system(preset: String, quality: int, density: float) -> GPUPart
 	p.emitting = false
 	return p
 
+static func _puff_noise_texture() -> ImageTexture:
+	if _noise_tex != null:
+		return _noise_tex
+	var n := PUFF_NOISE_SIZE
+	var freqs := [8, 16, 32]
+	var grids: Array[PackedFloat32Array] = []
+	var idx0_tbl: Array[PackedInt32Array] = []
+	var idx1_tbl: Array[PackedInt32Array] = []
+	var w_tbl: Array[PackedFloat32Array] = []
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 42197
+	for o in freqs.size():
+		var p: int = freqs[o]
+		var g := PackedFloat32Array()
+		g.resize(p * p)
+		for k in p * p:
+			g[k] = rng.randf()
+		grids.append(g)
+		var i0 := PackedInt32Array()
+		var i1 := PackedInt32Array()
+		var w := PackedFloat32Array()
+		i0.resize(n)
+		i1.resize(n)
+		w.resize(n)
+		var scale := float(p) / float(n)
+		for c in n:
+			var f := float(c) * scale
+			var ci := int(floorf(f))
+			var t := f - float(ci)
+			i0[c] = ci % p
+			i1[c] = (ci + 1) % p
+			w[c] = t * t * (3.0 - 2.0 * t)
+		idx0_tbl.append(i0)
+		idx1_tbl.append(i1)
+		w_tbl.append(w)
+	var bytes := PackedByteArray()
+	bytes.resize(n * n)
+	var g0 := grids[0]
+	var g1 := grids[1]
+	var g2 := grids[2]
+	var i0_0 := idx0_tbl[0]
+	var i1_0 := idx1_tbl[0]
+	var w_0 := w_tbl[0]
+	var i0_1 := idx0_tbl[1]
+	var i1_1 := idx1_tbl[1]
+	var w_1 := w_tbl[1]
+	var i0_2 := idx0_tbl[2]
+	var i1_2 := idx1_tbl[2]
+	var w_2 := w_tbl[2]
+	for y in n:
+		var row_off := y * n
+		var y0_0 := i0_0[y] * 8
+		var y1_0 := i1_0[y] * 8
+		var wy_0 := w_0[y]
+		var y0_1 := i0_1[y] * 16
+		var y1_1 := i1_1[y] * 16
+		var wy_1 := w_1[y]
+		var y0_2 := i0_2[y] * 32
+		var y1_2 := i1_2[y] * 32
+		var wy_2 := w_2[y]
+		for x in n:
+			var x0 := i0_0[x]
+			var x1 := i1_0[x]
+			var wx := w_0[x]
+			var v := 0.55 * lerpf(lerpf(g0[y0_0 + x0], g0[y0_0 + x1], wx), lerpf(g0[y1_0 + x0], g0[y1_0 + x1], wx), wy_0)
+			x0 = i0_1[x]
+			x1 = i1_1[x]
+			wx = w_1[x]
+			v += 0.275 * lerpf(lerpf(g1[y0_1 + x0], g1[y0_1 + x1], wx), lerpf(g1[y1_1 + x0], g1[y1_1 + x1], wx), wy_1)
+			x0 = i0_2[x]
+			x1 = i1_2[x]
+			wx = w_2[x]
+			v += 0.1375 * lerpf(lerpf(g2[y0_2 + x0], g2[y0_2 + x1], wx), lerpf(g2[y1_2 + x0], g2[y1_2 + x1], wx), wy_2)
+			bytes[row_off + x] = clampi(int(roundf(v * 255.0)), 0, 255)
+	var img := Image.create_from_data(n, n, false, Image.FORMAT_R8, bytes)
+	_noise_tex = ImageTexture.create_from_image(img)
+	return _noise_tex
+
 static func _build_resources() -> void:
+	var noise_tex := _puff_noise_texture()
 	var gradient := Gradient.new()
 	gradient.offsets = PackedFloat32Array([0.0, 0.08, 0.35, 0.7, 1.0])
 	gradient.colors = PackedColorArray([
@@ -169,6 +251,8 @@ static func _build_resources() -> void:
 		material.set_shader_parameter("ambient_color", _current_ambient)
 		material.set_shader_parameter("sun_color", _current_sun)
 		material.set_shader_parameter("sun_direction", _current_sun_dir)
+		material.set_shader_parameter("puff_noise", noise_tex)
+		material.set_shader_parameter("use_puff_noise", true)
 		var quad := QuadMesh.new()
 		quad.size = Vector2(1.0, 1.0)
 		quad.material = material
@@ -179,3 +263,4 @@ static func clear_pools() -> void:
 	_pools.clear()
 	_materials.clear()
 	_meshes.clear()
+	_noise_tex = null

@@ -291,3 +291,43 @@ static func fan_text(p: Dictionary = {}) -> String:
 	if pct == 0:
 		return "Standard fans"
 	return "%+d%% fans" % pct
+
+## "×1.20  +20% FANS" badge shared by the Difficulty & Assists page and EventSetupPanel.
+static func fan_badge(p: Dictionary = {}) -> String:
+	if p.is_empty():
+		p = current
+	return "×%.2f  %s" % [fan_multiplier(p), fan_text(p).to_upper()]
+
+## Applies a single UI control edit (`step`, `preset`, `shifting`, `line`, `damage`, or bool switch) to a cleaned copy
+## of `p`. Returns `{}` when `preset` selects Custom (out of PRESET_KEYS) so callers can re-sync without saving.
+static func apply_control(p: Dictionary, key: String, value: Variant) -> Dictionary:
+	var out := clean(p)
+	match key:
+		"step":
+			out.step = clampi(int(value), 0, STEPS.size() - 1)
+		"preset":
+			var idx := int(value)
+			if idx < 0 or idx >= PRESET_KEYS.size():
+				return {}
+			out = with_preset(out, PRESET_KEYS[idx])
+		"shifting":
+			out.shifting = "manual" if int(value) == 1 else "auto"
+		"line":
+			out.line = LINE_MODES[clampi(int(value), 0, LINE_MODES.size() - 1)]
+		"damage":
+			out.damage = DAMAGE_MODES[clampi(int(value), 0, DAMAGE_MODES.size() - 1)]
+		_:
+			if out.has(key):
+				out[key] = value if value is bool else int(value) == 1
+	return clean(out)
+
+## Selector index for any profile key (0..N for enums, 1/0 for booleans).
+static func control_index(p: Dictionary, key: String) -> int:
+	var c := clean(p)
+	match key:
+		"step": return int(c.step)
+		"preset": return preset_index(c)
+		"shifting": return 1 if String(c.shifting) == "manual" else 0
+		"line": return maxi(LINE_MODES.find(String(c.line)), 0)
+		"damage": return maxi(DAMAGE_MODES.find(String(c.damage)), 0)
+		_: return 1 if bool(c.get(key, false)) else 0

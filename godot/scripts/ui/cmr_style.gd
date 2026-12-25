@@ -429,6 +429,41 @@ static func _neon_ctrl_box(fill: Color, edge: Color, left_w: int, border_w: int,
 		s.shadow_offset = Vector2.ZERO
 	return s
 
+## Thin neon divider rule shared by menu pages and modal pop-ups.
+static func make_rule(col: Color, alpha := 0.45, height := 2.0) -> ColorRect:
+	var r := ColorRect.new()
+	r.color = Color(col, alpha)
+	r.custom_minimum_size.y = height
+	r.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	return r
+
+## Styles a primary or secondary neon modal action button using the active skin.
+static func style_action_button(b: Button, accent: Color, primary: bool) -> void:
+	var hot := HudLayout.neon_hot()
+	var glow := 0 if skin == "ps1" else 8
+	if primary:
+		var n := _neon_ctrl_box(accent.darkened(0.22), accent, 4, 2, glow)
+		var h := _neon_ctrl_box(accent, accent.lightened(0.25), 4, 2, glow)
+		var p := _neon_ctrl_box(accent.lightened(0.15), Color.WHITE, 4, 2, glow)
+		b.add_theme_stylebox_override("normal", n)
+		b.add_theme_stylebox_override("hover", h)
+		b.add_theme_stylebox_override("pressed", p)
+		b.add_theme_stylebox_override("focus", _focus_box())
+		b.add_theme_color_override("font_color", Color.WHITE)
+		b.add_theme_color_override("font_hover_color", INK)
+		b.add_theme_color_override("font_pressed_color", INK)
+		b.add_theme_color_override("font_focus_color", Color.WHITE)
+	else:
+		var n := _neon_ctrl_box(HudLayout.glass_plate(0.86), Color(MUTED, 0.5), 4, 1, 0)
+		var h := _neon_ctrl_box(HudLayout.glass_plate(0.94).lightened(0.08), hot, 4, 2, glow)
+		b.add_theme_stylebox_override("normal", n)
+		b.add_theme_stylebox_override("hover", h)
+		b.add_theme_stylebox_override("pressed", h)
+		b.add_theme_stylebox_override("focus", _focus_box())
+		b.add_theme_color_override("font_color", TEXT)
+		b.add_theme_color_override("font_hover_color", Color.WHITE)
+		b.add_theme_color_override("font_focus_color", Color.WHITE)
+
 static func _grabber(color: Color) -> StyleBoxFlat:
 	var s := StyleBoxFlat.new()
 	s.bg_color = color

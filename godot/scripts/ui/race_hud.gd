@@ -153,16 +153,69 @@ var _map_size := Vector2.ZERO
 var _map_world_pts := PackedVector2Array() ## track centreline in world metres for follow mode
 var _map_world_start := PackedVector2Array() ## start line endpoints in world metres for follow mode
 var _map_zoom := MapMarker.RACE_ZOOM_MIN ## smoothed visible span (m across) in follow mode
-var _map_key := "" ## what minimap_base last drew (track, size, flags, and player pose in follow mode)
+var _map_key := "" ## legacy key (kept for compatibility)
+var _map_static_layer: Node2D ## static world-space waters, buildings, track ribbons and start line (transformed in GPU)
+var _map_flag_layer: Node2D ## world-space yellow/red marshal sectors, redrawn only when flags change
+var _map_frame_layer: Control ## static neon radar border + corner accents drawn over the clipped map layers
+var _map_static_dirty := true
+var _map_flag_red := false
+var _map_flag_yellow := PackedInt32Array()
+var _map_xform := Transform2D.IDENTITY
+var _map_xform_size := Vector2.ZERO
 var _map_waters: Array[PackedVector2Array] = []
 var _map_buildings: Array[PackedVector2Array] = []
-## the waters and buildings above as one triangle batch (_build_map): one polygon draw each was 600-11,700 canvas
-## draw calls a frame (Tokyo, the Nordschleife), replayed every frame whatever the graphics preset
+## the waters and buildings above as one triangle batch (_build_map): drawn once onto _map_static_layer and
+## transformed on the GPU each frame instead of re-uploading vertices on every pose change
 var _map_fill_points := PackedVector2Array()
 var _map_fill_colors := PackedColorArray()
 var _map_fill_indices := PackedInt32Array()
 var _dash_key := [] ## what the dash last drew (size, lit segments, gear, speed)
 var _note_key := [] ## what the pace note last drew (race, the notes up, the sector between notes)
+# Per-frame dirty-guard caches to eliminate redundant _layout(), queue_redraw() and theme-override storms
+var _layout_dirty := true
+var _lay_size := Vector2(-1.0, -1.0)
+var _lay_hud_width := -1
+var _lay_mirror_y := -1.0
+var _lay_solo := false
+var _lay_tower_vis := false
+var _lay_mode_vis := false
+var _lay_pit_vis := false
+var _lay_help_vis := false
+var _lay_help_full := false
+var _lay_tower_h := -1.0
+var _lay_pit_h := -1.0
+var _lay_status := ""
+var _lay_banner := ""
+var _lay_banner_small := ""
+var _lay_stack_bits := -1
+var _lay_feed_h := -1.0
+var _flag_drawn_title := ""
+var _flag_drawn_sub := ""
+var _flag_drawn_col := Color(-1.0, -1.0, -1.0, -1.0)
+var _flag_had := false
+var _mission_key := ""
+var _delta_key: Array = []
+var _status_drawn := ""
+var _status_dirty := true
+var _split_was_showing := false
+var _feed_was_active := false
+var _tags_had := false
+var _banner_col := Color(-1.0, -1.0, -1.0, -1.0)
+var _banner_small_col := Color(-1.0, -1.0, -1.0, -1.0)
+var _text_w_cache := {}
+var _corner_v := PackedFloat64Array()
+var _corner_v_track: Track = null
+var _corner_v_bk := -1.0
+var _corner_v_ba := -1.0
+var _corner_v_loose := false
+var _brake_cache_frame := -1
+var _brake_cache_race_t := -1.0
+var _brake_cache_s := INF
+var _brake_cache_spd := INF
+var _brake_cache_brake := INF
+var _brake_cache_ax := INF
+var _brake_cache_live_s := INF
+var _brake_cache_state := {}
 ## Batching: every polygon, circle, arc and polyline drawn on its own is a separate draw call, and text
 ## between them breaks the glyph batches too (the HUD came to over 500 draw calls a frame). The busy
 ## panels gather their flat shapes into one triangle list (_tri_*), draw circles from small textures
@@ -221,6 +274,7 @@ func _ready() -> void:
 	deltabar = _canvas(_draw_delta_bar)
 	_place(deltabar, 0.5, 0.0, 0.5, 0.0, -DELTA_W * 0.5, 156, DELTA_W * 0.5, 156 + 92)
 	missionbar = _canvas(_draw_mission)
+	missionbar.visible = false
 	drift_meter = DriftMeter.new()
 	safe_frame.add_child(drift_meter)
 	splitbox = _canvas(_draw_splits)
@@ -237,6 +291,18 @@ func _ready() -> void:
 	minimap_base = _canvas(_draw_minimap_base, corners_group)
 	_place(minimap_base, 1.0, 0.0, 1.0, 0.0, -14 - MAP_S, 224, -14, 224 + MAP_S)
 	minimap_base.clip_contents = true # rivers and lakes run off the map; keep them inside its box
+	_map_static_layer = Node2D.new()
+	_map_static_layer.name = "MapStaticLayer"
+	_map_static_layer.draw.connect(_draw_minimap_static)
+	minimap_base.add_child(_map_static_layer)
+	_map_flag_layer = Node2D.new()
+	_map_flag_layer.name = "MapFlagLayer"
+	_map_flag_layer.visible = false
+	_map_flag_layer.draw.connect(_draw_minimap_flags)
+	minimap_base.add_child(_map_flag_layer)
+	_map_frame_layer = _canvas(_draw_minimap_frame, minimap_base)
+	_map_frame_layer.name = "MapFrameLayer"
+	_map_frame_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	minimap = _canvas(_draw_minimap, corners_group)
 	_place(minimap, 1.0, 0.0, 1.0, 0.0, -14 - MAP_S, 224, -14, 224 + MAP_S)
 	minimap.clip_contents = true
@@ -310,12 +376,41 @@ func start(race_: Race, world_: Node3D, audio_: RaceAudio) -> void:
 	_last_flag = ""
 	_refresh_t = 0.0
 	_map_track = null
+	_map_static_dirty = true
+	_map_flag_red = false
+	_map_flag_yellow.clear()
+	_map_xform_size = Vector2.ZERO
+	if _map_flag_layer:
+		_map_flag_layer.visible = false
+	if minimap_base:
+		minimap_base.queue_redraw()
+	if _map_frame_layer:
+		_map_frame_layer.queue_redraw()
 	_decel_last_t = -1.0
 	_decel_last_v = 0.0
 	_decel_measured = 0.0
 	_map_key = ""
 	_dash_key = []
+	_note_key = []
 	_fitted.clear()
+	_text_w_cache.clear()
+	_layout_dirty = true
+	_flag_drawn_title = ""
+	_flag_drawn_sub = ""
+	_flag_drawn_col = Color(-1.0, -1.0, -1.0, -1.0)
+	_flag_had = false
+	_mission_key = ""
+	_delta_key = []
+	_status_drawn = ""
+	_status_dirty = true
+	_split_was_showing = false
+	_feed_was_active = false
+	_tags_had = false
+	_banner_col = Color(-1.0, -1.0, -1.0, -1.0)
+	_banner_small_col = Color(-1.0, -1.0, -1.0, -1.0)
+	_corner_v_track = null
+	_brake_cache_frame = -1
+	_brake_cache_state = {}
 	_sheet = Qualifying.sheet(race) if race.s.qualifying else []
 	co_driver = CoDriver.new(race)
 	CoDriver.silence()
@@ -354,6 +449,7 @@ func set_hints(on: bool) -> void:
 	if not _help_full:
 		help.visible = on
 		_help_key = ""
+		_layout_dirty = true
 		_fit_help()
 
 func _pits_active() -> bool:
@@ -374,6 +470,7 @@ func toggle_help() -> void:
 	else:
 		help.visible = false
 		_help_full = false
+	_layout_dirty = true
 	_fit_help()
 
 func _draw_overtake() -> void:
@@ -406,7 +503,8 @@ func update(dt: float) -> void:
 		return
 	_clock += dt
 	# Nitrous feeds straight into DashGauge's curved Unbound-style boost bar (keeps bottom centre clear of the car)
-	_nitro_label.visible = false
+	if _nitro_label.visible:
+		_nitro_label.visible = false
 	# The keys stay untyped: a script error inside _dash_state / _pacenote_key returns null, and in an
 	# exported (release) build a typed Array `!=` on that null dereferences it and crashes the game.
 	var dash_key = _dash_state()
@@ -424,29 +522,60 @@ func update(dt: float) -> void:
 		help.visible = false
 	if race.s.mode != "race":
 		_update_mode()
-		deltabar.queue_redraw()
-	missionbar.visible = _mission_showing()
-	missionbar.queue_redraw()
+		var dkey := _delta_state_key()
+		if dkey != _delta_key:
+			_delta_key = dkey
+			deltabar.queue_redraw()
+	var m_show := _mission_showing()
+	if missionbar.visible != m_show:
+		missionbar.visible = m_show
+		if m_show:
+			_mission_key = _mission_state_key()
+			missionbar.queue_redraw()
+		else:
+			_mission_key = ""
+	elif m_show:
+		var mkey := _mission_state_key()
+		if mkey != _mission_key:
+			_mission_key = mkey
+			missionbar.queue_redraw()
 	_update_drift(dt)
 	var note_key = _pacenote_key()
 	if note_key is Array and note_key != _note_key:
 		_note_key = note_key
 		pacenote.queue_redraw()
-	flagbar.queue_redraw()
+	_flag = race.rc.player_flag() if race.rc and race.phase == "racing" else {}
+	if _flag.is_empty():
+		if _flag_had:
+			_flag_had = false
+			_flag_drawn_title = ""
+			_flag_drawn_sub = ""
+			_flag_drawn_col = Color(-1.0, -1.0, -1.0, -1.0)
+			flagbar.queue_redraw()
+	else:
+		var ftitle := String(_flag.get("title", ""))
+		var fsub := String(_flag.get("sub", ""))
+		var fcol: Color = _flag.get("color", Color.WHITE)
+		var fflash := ftitle.begins_with("SAFETY CAR") or ftitle == "DOUBLE YELLOW"
+		if fflash or not _flag_had or ftitle != _flag_drawn_title or fsub != _flag_drawn_sub or fcol != _flag_drawn_col:
+			_flag_had = true
+			_flag_drawn_title = ftitle
+			_flag_drawn_sub = fsub
+			_flag_drawn_col = fcol
+			flagbar.queue_redraw()
 	if race.player:
 		var spd := maxf(absf(race.player.speed), race.player.v if race.player.control == "rail" else 0.0)
 		var target_zoom := MapMarker.race_zoom_span(spd)
 		_map_zoom = target_zoom if dt <= 0.0 else lerpf(_map_zoom, target_zoom, minf(1.0, dt * 4.0))
-	if _minimap_key() != _map_key:
-		minimap_base.queue_redraw()
+	_update_map_layers()
 	minimap.queue_redraw()
 
 	if _overtake_timer > 0.0:
-		_overtake_timer -= dt
+		_overtake_timer = maxf(0.0, _overtake_timer - dt)
 		_overtake_control.queue_redraw()
-	_flag = race.rc.player_flag() if race.rc and race.phase == "racing" else {}
-	if not _overtake_allowed():
+	if not _overtake_allowed() and _overtake_timer > 0.0:
 		_overtake_timer = 0.0 # a call already up goes as the flag comes out
+		_overtake_control.queue_redraw()
 	var cur_pos: int = race.player.pos if (race and race.player) else -1
 	if race and race.phase == "racing" and _prev_player_pos > 0 and cur_pos > 0 and cur_pos != _prev_player_pos and _overtake_allowed():
 		if cur_pos < _prev_player_pos:
@@ -492,27 +621,159 @@ func update(dt: float) -> void:
 				audio.beep(1046.5, 3)
 			elif plyr.pos <= 3:
 				audio.beep(880.0, 2)
-	statusbar.queue_redraw()
-	_layout()
-	_update_motion(dt)
-	tags.queue_redraw()
+
 	_refresh_t -= dt
-	if _refresh_t > 0.0:
+	if _refresh_t <= 0.0:
+		_refresh_t = REFRESH
+		if race.s.qualifying:
+			_sheet = Qualifying.sheet(race)
+		var pit_vis := _pit_relevant()
+		if pitwall.visible != pit_vis:
+			pitwall.visible = pit_vis
+		_update_banner()
+		_update_event_sounds()
+		if tower.visible:
+			tower.queue_redraw()
+		clock.queue_redraw()
+		if modepanel.visible:
+			modepanel.queue_redraw()
+		var sp_show := _split_showing()
+		if sp_show or _split_was_showing:
+			_split_was_showing = sp_show
+			splitbox.queue_redraw()
+		var f_act := _feed_has_active()
+		if f_act or _feed_was_active:
+			_feed_was_active = f_act
+			feed.queue_redraw()
+		if pitwall.visible:
+			pitwall.queue_redraw()
+
+	if _status_dirty or _status_text != _status_drawn:
+		_status_dirty = false
+		_status_drawn = _status_text
+		statusbar.queue_redraw()
+	_layout_if_dirty()
+	_update_motion(dt)
+	_update_tags()
+
+func _update_tags() -> void:
+	if race.cars.size() <= 1 or not is_instance_valid(world) or not world.camera:
+		if _tags_had:
+			_tags_had = false
+			tags.queue_redraw()
 		return
-	_refresh_t = REFRESH
-	if race.s.qualifying:
-		_sheet = Qualifying.sheet(race)
-	pitwall.visible = _pit_relevant()
+	var focus := race.player
+	var any_near := false
+	if focus != null:
+		for car in race.cars:
+			if car == focus or car.dnf:
+				continue
+			var dx := car.x - focus.x
+			var dy := car.y - focus.y
+			if dx * dx + dy * dy <= 8100.0:
+				any_near = true
+				break
+	if any_near:
+		_tags_had = true
+		tags.queue_redraw()
+	elif _tags_had:
+		_tags_had = false
+		tags.queue_redraw()
+
+func _delta_state_key() -> Array:
+	if not race or race.s.mode == "race" or warp > 1:
+		return [0]
+	var showing := not _mode_split.is_empty() and _clock < float(_mode_split.until)
+	if race.stage:
+		return [1, _mode_seen] if showing else [0]
+	var tt := race.tt
+	if not tt:
+		return [0]
+	if showing:
+		return [2, _mode_seen]
+	if tt.out_lap():
+		return [3]
+	var d = tt.live_delta()
+	var vs_rec := false
+	if d == null and records:
+		d = records.gap()
+		vs_rec = true
+	if d == null or race.phase != "racing":
+		return [0]
+	return [4, roundi(float(d) * 100.0), tt.valid, vs_rec]
+
+func _mission_state_key() -> String:
+	var p := race.player
+	var sz_k := "%d:%d" % [roundi(missionbar.size.x), roundi(missionbar.size.y)]
+	match race.s.mission:
+		"knockout":
+			var left := 0
+			for x: RaceCar in race.cars:
+				if not x.dnf:
+					left += 1
+			var ko_n := race.knocked_out.size()
+			var ko_flash := ko_n > 0 and race.race_time - float(race.knocked_out[-1].t) < KO_FLASH
+			var zone := race.knockout_zone()
+			var z_id := zone.id if zone != null else -1
+			var gap_m := 0
+			if zone != null and zone != p:
+				var gap := race.track.rel(p.s - zone.s) if p.lap == zone.lap else float(p.lap - zone.lap) * race.track.L
+				gap_m = roundi(maxf(0.0, gap))
+			return "ko|%s|%d|%d|%d|%d|%d|%d" % [sz_k, left, race.order[0].lap, ko_n, 1 if ko_flash else 0, z_id, gap_m]
+		"drag":
+			var dist := race.s.finish_distance
+			var run := clampf(race.run_distance(p), 0.0, dist)
+			var t = p.finish_time if p.finished else (race.race_time if race.phase == "racing" else 0.0)
+			return "dg|%s|%d|%d|%d|%d|%d" % [sz_k, int(ceilf(dist - run)), p.pos, 1 if p.finished else 0, roundi(float(t) * 100.0) if t != null else -1, int(absf(p.speed) * 3.6)]
+		"drift":
+			var ds := race.drift
+			if ds == null:
+				return "dr|none"
+			var ev_on := ds.event_t > race.clock - 1.6 and ds.last_event != ""
+			var run_q := roundi(race.run_distance(p)) if race.s.finish_distance > 0.0 else 0
+			return "dr|%s|%d|%d|%d|%d|%s|%d" % [sz_k, ds.total(), int(ds.combo), roundi(ds.mult * 10.0), 1 if ev_on else 0, ds.last_event, run_q]
+		_:
+			var L := race.sprint_length() if race.s.sprint else race.track.L * race.R
+			var run := clampf(race.sprint_run(p) if race.s.sprint else p.lap * race.track.L + p.s, 0.0, L)
+			var kind := race.track.loose_at(race.track.wrap_s(p.s)) if race.s.loose_spans else 0
+			return "ms|%s|%d|%d|%d" % [sz_k, p.pos, roundi(run * 0.1), kind]
+
+func _layout_stack_bits() -> int:
+	var bits := 0
+	if not _flag.is_empty(): bits |= 1
+	if _split_showing(): bits |= 2
+	if _overtake_timer > 0.0: bits |= 4
+	if _delta_showing(): bits |= 8
+	if race != null and race.tt != null and race.tt.out_lap(): bits |= 16
+	if _mission_showing(): bits |= 32
+	return bits
+
+func _layout_if_dirty() -> void:
+	if size.x < 1.0 or size.y < 1.0:
+		return
+	if _layout_dirty or size != _lay_size or HudLayout.hud_width != _lay_hud_width:
+		_layout()
+		return
+	var solo := race != null and race.s.mode != "race"
+	var tw_h := _tower_height() if tower.visible else 0.0
+	var pw_h := _pitwall_height() if pitwall.visible else 0.0
+	var sbits := _layout_stack_bits()
+	if RearMirror.screen_bottom == _lay_mirror_y \
+			and solo == _lay_solo \
+			and tower.visible == _lay_tower_vis \
+			and modepanel.visible == _lay_mode_vis \
+			and pitwall.visible == _lay_pit_vis \
+			and help.visible == _lay_help_vis \
+			and _help_full == _lay_help_full \
+			and tw_h == _lay_tower_h \
+			and pw_h == _lay_pit_h \
+			and _status_text == _lay_status \
+			and banner.text == _lay_banner \
+			and banner_small.text == _lay_banner_small \
+			and sbits == _lay_stack_bits \
+			and _feed_h == _lay_feed_h:
+		return
 	_layout()
-	tower.queue_redraw()
-	clock.queue_redraw()
-	modepanel.queue_redraw()
-	splitbox.queue_redraw()
-	lights.queue_redraw()
-	feed.queue_redraw()
-	pitwall.queue_redraw()
-	_update_banner()
-	_update_event_sounds()
 
 # ---------------- layout ----------------
 const EDGE := 14.0 ## legacy margin constant; _layout() pulls panels inward via HudLayout.hud_inset()
@@ -660,6 +921,23 @@ func _layout() -> void:
 		_reserved.append(Rect2(shift + Vector2(_mx, _my), Vector2(left_w, mh)))
 	if pitwall.visible:
 		_reserved.append(Rect2(shift + Vector2(_mx, H - _my - pw_h), Vector2(pw_w, pw_h)))
+	_layout_dirty = false
+	_lay_size = size
+	_lay_hud_width = HudLayout.hud_width
+	_lay_mirror_y = RearMirror.screen_bottom
+	_lay_solo = solo_mode
+	_lay_tower_vis = tower.visible
+	_lay_mode_vis = modepanel.visible
+	_lay_pit_vis = pitwall.visible
+	_lay_help_vis = help.visible
+	_lay_help_full = _help_full
+	_lay_tower_h = th if tower.visible else 0.0
+	_lay_pit_h = pw_h if pitwall.visible else 0.0
+	_lay_status = _status_text
+	_lay_banner = banner.text
+	_lay_banner_small = banner_small.text
+	_lay_stack_bits = _layout_stack_bits()
+	_lay_feed_h = _feed_h
 
 ## Where the key help sits: the rect its offsets ask for, grown to the panel's real rect (a label can need
 ## more height than measured, e.g. another skin's face, and the panel then grows upward over what is above).
@@ -816,8 +1094,22 @@ func _skin_changed() -> void:
 	_dash_key = []
 	_note_key = []
 	_map_key = ""
+	_map_static_dirty = true
+	_map_flag_red = false
+	_map_flag_yellow.clear()
 	_help_key = ""
+	_mission_key = ""
+	_delta_key = []
+	_flag_drawn_title = ""
+	_flag_drawn_sub = ""
+	_flag_drawn_col = Color(-1.0, -1.0, -1.0, -1.0)
+	_status_drawn = ""
+	_status_dirty = true
+	_banner_col = Color(-1.0, -1.0, -1.0, -1.0)
+	_banner_small_col = Color(-1.0, -1.0, -1.0, -1.0)
+	_layout_dirty = true
 	_fitted.clear()
+	_text_w_cache.clear()
 	for c in get_children():
 		if c is CanvasItem:
 			(c as CanvasItem).queue_redraw()
@@ -827,6 +1119,12 @@ func _skin_changed() -> void:
 				(c as CanvasItem).queue_redraw()
 	for c in _corner_panels:
 		c.queue_redraw()
+	if _map_static_layer:
+		_map_static_layer.queue_redraw()
+	if _map_flag_layer and _map_flag_layer.visible:
+		_map_flag_layer.queue_redraw()
+	if _map_frame_layer:
+		_map_frame_layer.queue_redraw()
 
 # ---------------- helpers ----------------
 func _motion_group(group_name: String) -> Control:
@@ -850,14 +1148,20 @@ func _update_motion(dt: float) -> void:
 
 func _apply_motion() -> void:
 	if dash_group:
-		dash_group.position = _motion.dash_offset
+		if dash_group.position != _motion.dash_offset:
+			dash_group.position = _motion.dash_offset
 	if dash:
-		dash.pivot_offset = dash.size * 0.5
-		dash.rotation = _motion.dash_rot
-		dash.scale = _motion.dash_scale
+		var dpivot := dash.size * 0.5
+		if dash.pivot_offset != dpivot:
+			dash.pivot_offset = dpivot
+		if dash.rotation != _motion.dash_rot:
+			dash.rotation = _motion.dash_rot
+		if dash.scale != _motion.dash_scale:
+			dash.scale = _motion.dash_scale
 		dash.set_tilt(_motion.dash_skew)
 	if corners_group:
-		corners_group.position = _motion.corner_offset
+		if corners_group.position != _motion.corner_offset:
+			corners_group.position = _motion.corner_offset
 	var crot := _motion.corner_rot
 	# set only on a change: assigning these every frame made every corner panel (the minimap with its thousands of
 	# buildings among them) re-record its drawing each frame
@@ -930,34 +1234,52 @@ func _tri_rect(rect: Rect2, col: Color) -> void:
 func _tri_gbar(rect: Rect2, hi := BAR_HI, lo := BAR_LO) -> void:
 	_tri_quad(rect.position, Vector2(rect.end.x, rect.position.y), rect.end, Vector2(rect.position.x, rect.end.y), hi, lo, lo, hi)
 
-## A polyline into the triangle list: width wide with a pixel of soft edge each side, like an
+## A polyline into the triangle list: width wide with aa units of soft edge each side, like an
 ## antialiased draw_polyline (which Godot splits into dozens of draw calls). closed when it ends where it starts.
-func _tri_strip(pts: PackedVector2Array, width: float, col: Color, closed := false) -> void:
+func _tri_strip(pts: PackedVector2Array, width: float, col: Color, closed := false, aa := 1.0) -> void:
 	var n := pts.size()
 	if n < 2:
 		return
 	var clear := Color(col, 0.0)
 	var half := width * 0.5
+	var outer := half + aa
 	var base := _tri_points.size()
+	_tri_points.resize(base + n * 4)
+	_tri_colors.resize(base + n * 4)
 	for i in n:
-		var prev := pts[i - 1] if i > 0 else (pts[n - 2] if closed else pts[0])
-		var next := pts[i + 1] if i < n - 1 else (pts[1] if closed else pts[n - 1])
-		var n1 := (pts[i] - prev).normalized().orthogonal() if pts[i] != prev else Vector2.ZERO
-		var n2 := (next - pts[i]).normalized().orthogonal() if next != pts[i] else Vector2.ZERO
-		var m := (n1 + n2).normalized() if n1 + n2 != Vector2.ZERO else (n1 if n1 != Vector2.ZERO else n2)
+		var p := pts[i]
+		var prev := pts[i - 1] if i > 0 else (pts[n - 2] if closed else p)
+		var next := pts[i + 1] if i < n - 1 else (pts[1] if closed else p)
+		var n1 := (p - prev).normalized().orthogonal() if p != prev else Vector2.ZERO
+		var n2 := (next - p).normalized().orthogonal() if next != p else Vector2.ZERO
+		var ns := n1 + n2
+		var m := ns.normalized() if ns != Vector2.ZERO else (n1 if n1 != Vector2.ZERO else n2)
 		# mitre the corner, but not into a spike on a hairpin
 		var k := 1.0 / maxf(0.5, m.dot(n1 if n1 != Vector2.ZERO else n2))
-		for off in [half + 1.0, half, -half, -half - 1.0]:
-			_tri_points.append(pts[i] + m * off * k)
-		_tri_colors.append(clear)
-		_tri_colors.append(col)
-		_tri_colors.append(col)
-		_tri_colors.append(clear)
+		var mk := m * k
+		var v := base + i * 4
+		_tri_points[v] = p + mk * outer
+		_tri_points[v + 1] = p + mk * half
+		_tri_points[v + 2] = p - mk * half
+		_tri_points[v + 3] = p - mk * outer
+		_tri_colors[v] = clear
+		_tri_colors[v + 1] = col
+		_tri_colors[v + 2] = col
+		_tri_colors[v + 3] = clear
+	var ibase := _tri_indices.size()
+	_tri_indices.resize(ibase + (n - 1) * 18)
 	for i in n - 1:
 		var a := base + i * 4
 		var b := a + 4
+		var seg_o := ibase + i * 18
 		for band in 3:
-			_tri_indices.append_array(PackedInt32Array([a + band, b + band, b + band + 1, a + band, b + band + 1, a + band + 1]))
+			var o := seg_o + band * 6
+			_tri_indices[o] = a + band
+			_tri_indices[o + 1] = b + band
+			_tri_indices[o + 2] = b + band + 1
+			_tri_indices[o + 3] = a + band
+			_tri_indices[o + 4] = b + band + 1
+			_tri_indices[o + 5] = a + band + 1
 
 ## A meter (a dark track filled to frac in col) into the triangle list.
 func _tri_meter(rect: Rect2, frac: float, col: Color) -> void:
@@ -991,7 +1313,7 @@ func _flush_badges(c: Control) -> void:
 	_badges.clear()
 
 ## Draws the triangle list in one call and empties it.
-func _tri_flush(c: Control) -> void:
+func _tri_flush(c: CanvasItem) -> void:
 	if not _tri_indices.is_empty():
 		RenderingServer.canvas_item_add_triangle_array(c.get_canvas_item(), _tri_indices, _tri_points, _tri_colors)
 	_tri_points.clear()
@@ -1058,7 +1380,15 @@ func _round(c: Control, center: Vector2, r: float, col: Color, inner := 0.0) -> 
 	c.draw_texture_rect(tex, Rect2(center - Vector2(r, r), Vector2(r, r) * 2.0), false, col)
 
 func _text_w(s: String, size: int, bold := false) -> float:
-	return (_bold if bold else _font).get_string_size(s, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x
+	var key := "%d|%d|%s" % [1 if bold else 0, size, s]
+	var cached: Variant = _text_w_cache.get(key)
+	if cached != null:
+		return float(cached)
+	var w := (_bold if bold else _font).get_string_size(s, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x
+	if _text_w_cache.size() >= 512:
+		_text_w_cache.clear()
+	_text_w_cache[key] = w
+	return w
 
 func _fit(s: String, size: int, width: float) -> String:
 	return _fit_font(_bold, s, size, width)
@@ -1435,19 +1765,39 @@ func _live_brake_state(live: Array) -> Dictionary:
 		return {"countdown": 0, "brake_alert": false}
 	var tr := race.track
 	var spd := maxf(0.0, p.speed if p.control == "free" else p.v)
+	var ax := p.phys.ax_f if p.phys != null else 0.0
+	var live0_s := float((live[0] as Dictionary).s) if not live.is_empty() else -1.0
+	var frame := Engine.get_process_frames()
+	if frame == _brake_cache_frame and race.race_time == _brake_cache_race_t \
+			and p.s == _brake_cache_s and spd == _brake_cache_spd \
+			and p.brake == _brake_cache_brake and ax == _brake_cache_ax \
+			and live0_s == _brake_cache_live_s and not _brake_cache_state.is_empty():
+		return _brake_cache_state
 	var mu := race.plan_grip(p) if (race.tyres and race.weather) else 1.0
 	var countdown := 0
 	if not live.is_empty():
-		var nt0: Dictionary = live[0]
-		var ahead0 := tr.wrap_s(float(nt0.s) - p.s)
+		var ahead0 := tr.wrap_s(live0_s - p.s)
 		if ahead0 > tr.L * 0.5:
 			ahead0 = 0.0
 		countdown = PaceNotes.countdown_metres(ahead0)
-	var corner_v := PaceNotes.corner_profile(tr, race.brake_k, race.brake_aero, race._loose)
+	if _corner_v_track != tr or _corner_v_bk != race.brake_k or _corner_v_ba != race.brake_aero or _corner_v_loose != race._loose:
+		_corner_v_track = tr
+		_corner_v_bk = race.brake_k
+		_corner_v_ba = race.brake_aero
+		_corner_v_loose = race._loose
+		_corner_v = PaceNotes.corner_profile(tr, race.brake_k, race.brake_aero, race._loose)
 	var actual_decel := _player_decel(p, spd)
-	var cue := PaceNotes.track_brake_cue(tr, corner_v, p.s, spd,
+	var cue := PaceNotes.track_brake_cue(tr, _corner_v, p.s, spd,
 		race.brake_k * p.fx_brake, race.brake_aero * p.fx_brake, mu, p.brake, actual_decel)
-	return {"countdown": countdown, "brake_alert": bool(cue.brake)}
+	_brake_cache_frame = frame
+	_brake_cache_race_t = race.race_time
+	_brake_cache_s = p.s
+	_brake_cache_spd = spd
+	_brake_cache_brake = p.brake
+	_brake_cache_ax = ax
+	_brake_cache_live_s = live0_s
+	_brake_cache_state = {"countdown": countdown, "brake_alert": bool(cue.brake)}
+	return _brake_cache_state
 
 func _draw_pacenote() -> void:
 	if not race:
@@ -1827,19 +2177,25 @@ func _update_banner() -> void:
 		_status_text = "CO-DRIVER  ·  TIME ×%d  ( , . )" % warp if warp > 1 else "AUTOPILOT  ·  O"
 	if race.s.qualifying and p.lap >= 1 and p.invalid_lap and small == "" and not p.finished:
 		small = "LAP INVALID — you left the track"
-	banner.text = big
-	banner_small.text = small
+	if banner.text != big:
+		banner.text = big
+	if banner_small.text != small:
+		banner_small.text = small
 	var is_alert := big in ["WRONG WAY", "OFF TRACK"]
 	var is_victory := big.begins_with("VICTORY")
 	var is_podium := big.begins_with("PODIUM")
 	var col := RED if is_alert else (CmrStyle.AMBER if is_victory else (Color("#38bdf8") if is_podium else (YELLOW if box else TEXT)))
-	banner.add_theme_color_override("font_color", col)
-	if is_alert:
-		banner_small.add_theme_color_override("font_color", CmrStyle.ORANGE_SOFT)
-	else:
-		banner_small.add_theme_color_override("font_color", CmrStyle.MUTED)
+	if col != _banner_col:
+		_banner_col = col
+		banner.add_theme_color_override("font_color", col)
+	var small_col := CmrStyle.ORANGE_SOFT if is_alert else CmrStyle.MUTED
+	if small_col != _banner_small_col:
+		_banner_small_col = small_col
+		banner_small.add_theme_color_override("font_color", small_col)
 	# BOX BOX and alerts blink (by fading, so the stack under the pace notes keeps its place)
-	banner.modulate.a = 1.0 if (not box and not is_alert) or fmod(_clock, 0.7) < 0.42 else 0.0
+	var target_a := 1.0 if (not box and not is_alert) or fmod(_clock, 0.7) < 0.42 else 0.0
+	if banner.modulate.a != target_a:
+		banner.modulate.a = target_a
 
 func _update_event_sounds() -> void:
 	for e in race.events:
@@ -1867,6 +2223,10 @@ func _feed_events() -> Array:
 		_feed_cache_n = race.events.size()
 		_feed_cache = race.events.filter(func(e): return not str(e.text).begins_with("Grid set"))
 	return _feed_cache
+
+func _feed_has_active() -> bool:
+	var evs := _feed_events()
+	return not evs.is_empty() and race.clock - float(evs[-1].t) < 10.0
 
 func _draw_feed() -> void:
 	if not race:
@@ -2120,6 +2480,11 @@ func _build_map() -> void:
 						fills.append([pts, Color(0.42, 0.50, 0.62, 0.24), true])
 	for f in fills:
 		_map_fill(f[0], f[1], f[2])
+	_map_static_dirty = true
+	_map_flag_red = false
+	_map_flag_yellow.clear()
+	if _map_static_layer:
+		_map_static_layer.queue_redraw()
 
 func _map_fill(pts: PackedVector2Array, col: Color, building: bool) -> void:
 	var tris := Geometry2D.triangulate_polygon(pts)
@@ -2141,59 +2506,123 @@ func _map_follow_xform(sz: Vector2) -> Transform2D:
 	var h := p.heading if p else 0.0
 	return MapMarker.mini_xform(cpos, h, _map_zoom * 0.5, sz, MapMarker.RACE_CAR_Y_FRAC)
 
-## What minimap_base shows: the circuit, the map's size, the flags along it, and (in follow mode) the
-## player's quantized pose so the base stays cached when stationary and tracks smoothly when moving.
-func _minimap_key() -> String:
+## Updates the cached world-space minimap layers in GPU space (no per-frame vertex re-upload or ribbon allocs).
+func _update_map_layers() -> void:
 	if not race:
-		return ""
-	var key := "%d:%s" % [race.track.get_instance_id(), minimap.size]
+		return
+	if _map_track != race.track:
+		_build_map()
+	if _map_static_dirty:
+		_map_static_dirty = false
+		if _map_static_layer:
+			_map_static_layer.queue_redraw()
+	var sz := minimap.size
+	var xform := _map_follow_xform(sz)
+	_map_xform = xform
+	_map_xform_size = sz
+	if _map_static_layer and _map_static_layer.transform != xform:
+		_map_static_layer.transform = xform
+	if not _map_flag_layer:
+		return
 	var rc := race.rc
-	if rc:
-		key += ":%s:%d" % [rc.flag, hash(rc.yellow)]
-	if race.player:
-		var p := race.player
-		key += ":%d:%d:%d:%d" % [roundi(p.x), roundi(p.y), roundi(p.heading * 100.0), roundi(_map_zoom * 0.5)]
-	return key
+	var any_flag := false
+	if rc != null:
+		if rc.flag == "red":
+			any_flag = true
+		else:
+			for k in rc.yellow.size():
+				if rc.yellow[k] != 0:
+					any_flag = true
+					break
+	if not any_flag:
+		if _map_flag_layer.visible:
+			_map_flag_layer.visible = false
+		_map_flag_red = false
+		if not _map_flag_yellow.is_empty():
+			_map_flag_yellow.clear()
+		return
+	if not _map_flag_layer.visible:
+		_map_flag_layer.visible = true
+	if _map_flag_layer.transform != xform:
+		_map_flag_layer.transform = xform
+	var is_red := rc.flag == "red"
+	if is_red != _map_flag_red or (not is_red and rc.yellow != _map_flag_yellow):
+		_map_flag_red = is_red
+		_map_flag_yellow = PackedInt32Array() if is_red else rc.yellow.duplicate()
+		_map_flag_layer.queue_redraw()
 
-## The map's backdrop, the circuit and its flagged sectors; the cars go on minimap over it.
+## Static dark backdrop under the clipped world-space minimap layers; redrawn only on resize / skin change.
 func _draw_minimap_base() -> void:
 	if not race:
 		return
-	if _map_track != race.track or _map_size != minimap.size:
+	minimap_base.draw_rect(Rect2(Vector2.ZERO, minimap_base.size), HudLayout.glass_plate(0.84))
+
+## Static world-space waters, buildings, 3 track ribbons and start/finish line; drawn once per track/skin
+## onto _map_static_layer and moved each frame purely via Node2D.transform.
+func _draw_minimap_static() -> void:
+	if not race:
+		return
+	if _map_track != race.track:
 		_build_map()
-	_map_key = _minimap_key()
-	var rect := Rect2(Vector2.ZERO, minimap_base.size)
 	var cyan := HudLayout.neon_primary()
 	var hot := HudLayout.neon_hot()
-	minimap_base.draw_rect(rect, HudLayout.glass_plate(0.84))
-	var p := race.player
-	var car_pos := Vector2(p.x, p.y) if p else Vector2.ZERO
-	var xform := _map_follow_xform(minimap_base.size)
 	if not _map_fill_indices.is_empty():
-		# Draw every water & building polygon in one GPU-transformed batch without rebuilding geometry
-		minimap_base.draw_set_transform_matrix(xform)
-		RenderingServer.canvas_item_add_triangle_array(minimap_base.get_canvas_item(), _map_fill_indices, _map_fill_points, _map_fill_colors)
-		minimap_base.draw_set_transform_matrix(Transform2D.IDENTITY)
-	var cull_r := _map_zoom * 1.15
-	var runs := _cull_world_ribbon(_map_world_pts, car_pos, cull_r, xform)
-	for run in runs:
-		_tri_strip(run, 9.5, Color(cyan, 0.28), false)
-		_tri_strip(run, 6.2, _shade(0.88), false)
-		_tri_strip(run, 3.4, Color("#f2f9ff"), false)
-	if _map_world_start.size() == 2 and _map_world_start[0].distance_to(car_pos) <= cull_r:
-		_tri_strip(PackedVector2Array([xform * _map_world_start[0], xform * _map_world_start[1]]), 3.5, hot)
-	if race.rc:
-		_draw_map_flags(race.rc, xform, car_pos, cull_r)
-	_tri_flush(minimap_base)
-	# thick glowing neon radar border + bright corner accents
-	minimap_base.draw_rect(rect.grow(-2.5), Color(cyan, 0.28), false, 6.0)
-	minimap_base.draw_rect(rect.grow(-1.5), cyan, false, 2.5)
+		RenderingServer.canvas_item_add_triangle_array(_map_static_layer.get_canvas_item(), _map_fill_indices, _map_fill_points, _map_fill_colors)
+	# World-space widths calibrated to ~500 m nominal span on the 214 px minimap (xform scales with HUD scale & zoom)
+	const M_PER_PX := 500.0 / MAP_S
+	if _map_world_pts.size() >= 2:
+		var closed := _map_world_pts[0].distance_squared_to(_map_world_pts[-1]) < 1.0
+		_tri_strip(_map_world_pts, 9.5 * M_PER_PX, Color(cyan, 0.28), closed, M_PER_PX)
+		_tri_strip(_map_world_pts, 6.2 * M_PER_PX, _shade(0.88), closed, M_PER_PX)
+		_tri_strip(_map_world_pts, 3.4 * M_PER_PX, Color("#f2f9ff"), closed, M_PER_PX)
+	if _map_world_start.size() == 2:
+		_tri_strip(_map_world_start, 3.5 * M_PER_PX, hot, false, M_PER_PX)
+	_tri_flush(_map_static_layer)
+
+## World-space yellow/red marshal sector highlights; drawn onto _map_flag_layer only when flag state changes.
+func _draw_minimap_flags() -> void:
+	if not race or not race.rc:
+		return
+	var rc := race.rc
+	var tr := race.track
+	const M_PER_PX := 500.0 / MAP_S
+	if rc.flag == "red":
+		if _map_world_pts.size() >= 2:
+			var closed := _map_world_pts[0].distance_squared_to(_map_world_pts[-1]) < 1.0
+			_tri_strip(_map_world_pts, 3.2 * M_PER_PX, RED, closed, M_PER_PX)
+		_tri_flush(_map_flag_layer)
+		return
+	var step := 15.0
+	for k in rc.n_sec:
+		var lvl: int = rc.yellow[k] if k < rc.yellow.size() else 0
+		if lvl == 0:
+			continue
+		var col := Color("#ffd21a") if lvl == 2 else Color("#ffe98a")
+		var pts := PackedVector2Array()
+		var s := k * rc.sec_len
+		while s <= (k + 1) * rc.sec_len + 0.1:
+			var q := tr.pos(s, 0.0)
+			pts.append(Vector2(q[0], q[1]))
+			s += step
+		if pts.size() >= 2:
+			_tri_strip(pts, (4.0 if lvl == 2 else 3.2) * M_PER_PX, col, false, M_PER_PX)
+	_tri_flush(_map_flag_layer)
+
+## Static neon radar border + corner accents drawn above the clipped map layers; redrawn only on resize / skin change.
+func _draw_minimap_frame() -> void:
+	if not race:
+		return
+	var rect := Rect2(Vector2.ZERO, _map_frame_layer.size)
+	var cyan := HudLayout.neon_primary()
+	var hot := HudLayout.neon_hot()
+	_map_frame_layer.draw_rect(rect.grow(-2.5), Color(cyan, 0.28), false, 6.0)
+	_map_frame_layer.draw_rect(rect.grow(-1.5), cyan, false, 2.5)
 	var corner := 18.0
 	for p0 in [Vector2(1.5, 1.5), Vector2(rect.size.x - 1.5, 1.5), Vector2(1.5, rect.size.y - 1.5), Vector2(rect.size.x - 1.5, rect.size.y - 1.5)]:
 		var dx := corner if p0.x < rect.size.x * 0.5 else -corner
 		var dy := corner if p0.y < rect.size.y * 0.5 else -corner
-		minimap_base.draw_line(p0, p0 + Vector2(dx, 0), hot, 3.0)
-		minimap_base.draw_line(p0, p0 + Vector2(0, dy), hot, 3.0)
+		_map_frame_layer.draw_line(p0, p0 + Vector2(dx, 0), hot, 3.0)
+		_map_frame_layer.draw_line(p0, p0 + Vector2(0, dy), hot, 3.0)
 
 ## Splits a world-space closed track polyline into contiguous visible runs within `cull_r` of `centre`,
 ## projecting only the visible vertices through `xform` (plus 1 point of overlap each side so clips stay clean).
@@ -2226,13 +2655,13 @@ static func _cull_world_ribbon(world_pts: PackedVector2Array, centre: Vector2, c
 func _draw_minimap() -> void:
 	if not race:
 		return
-	if _map_track != race.track or _map_size != minimap.size:
+	if _map_track != race.track:
 		_build_map()
 	var rc := race.rc
 	var p := race.player
 	var cyan := HudLayout.neon_primary()
 	var boost := HudLayout.neon_boost()
-	var xform := _map_follow_xform(minimap.size)
+	var xform := _map_xform if _map_xform_size == minimap.size else _map_follow_xform(minimap.size)
 	var box := Rect2(Vector2.ZERO, minimap.size).grow(12.0)
 	# all the dots, then all their rims: two batched draws instead of two per car
 	var dots: Array = [] ## [centre, colour]
@@ -2267,31 +2696,6 @@ func _draw_minimap() -> void:
 			var on := fmod(_clock, 0.5) < 0.25
 			minimap.draw_rect(Rect2(sp - Vector2(4.5, 4.5), Vector2(9, 9)), Color("#ffd21a") if on else Color.WHITE)
 			minimap.draw_rect(Rect2(sp - Vector2(4.5, 4.5), Vector2(9, 9)), Color.BLACK, false, 1.5)
-
-## Yellow marshal sectors along the minimap line (the whole lap turns red under a red flag).
-func _draw_map_flags(rc: RaceControl, xform: Transform2D, centre: Vector2, cull_r: float) -> void:
-	var tr := race.track
-	var step := 15.0
-	for k in rc.n_sec:
-		var lvl := 3 if rc.flag == "red" else rc.yellow[k]
-		if lvl == 0:
-			continue
-		var col := RED if lvl == 3 else (Color("#ffd21a") if lvl == 2 else Color("#ffe98a"))
-		var pts := PackedVector2Array()
-		var s := k * rc.sec_len
-		while s <= (k + 1) * rc.sec_len + 0.1:
-			var q := tr.pos(s, 0.0)
-			var w := Vector2(q[0], q[1])
-			if absf(w.x - centre.x) <= cull_r and absf(w.y - centre.y) <= cull_r:
-				pts.append(xform * w)
-			elif pts.size() >= 2:
-				_tri_strip(pts, 4.0 if lvl == 2 else 3.2, col)
-				pts = PackedVector2Array()
-			else:
-				pts.clear()
-			s += step
-		if pts.size() >= 2:
-			_tri_strip(pts, 4.0 if lvl == 2 else 3.2, col)
 
 func _draw_tags() -> void:
 	if not race or not is_instance_valid(world) or not world.camera:

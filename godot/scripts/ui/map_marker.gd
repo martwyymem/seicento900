@@ -7,11 +7,14 @@ extends RefCounted
 ## Map metres -> minimap pixels (heading up: what lies ahead of the car is above the centre, the car's
 ## right-hand side to the right). A radius under a metre is treated as a metre rather than dividing by zero.
 static func mini_xy(p: Vector2, car_pos: Vector2, heading: float, radius: float, sz: Vector2) -> Vector2:
-	var f := Vector2(cos(heading), sin(heading))
-	var rt := Vector2(-f.y, f.x)
-	var d := p - car_pos
-	var o := Vector2(d.dot(rt), -d.dot(f)) / maxf(radius, 1.0)
-	return sz * 0.5 + o * sz * 0.5
+	return mini_xy_cs(p, car_pos, cos(heading), sin(heading), radius, sz * 0.5)
+
+## Fast heading-up minimap projection using precomputed (cos(heading), sin(heading)) and half-size (sz * 0.5).
+static func mini_xy_cs(p: Vector2, car_pos: Vector2, c: float, s: float, radius: float, half: Vector2) -> Vector2:
+	var inv_r := 1.0 / maxf(radius, 1.0)
+	var dx := p.x - car_pos.x
+	var dy := p.y - car_pos.y
+	return Vector2(half.x + (-dx * s + dy * c) * inv_r * half.x, half.y - (dx * c + dy * s) * inv_r * half.y)
 
 ## A marker pixel clamped onto the minimap's rim circle (lim_frac of its width from the centre). Returns
 ## {pos, edge, dir}: edge is true when it was pulled in, dir is the unit direction it lies in from the centre
@@ -43,7 +46,7 @@ static func big_world(q: Vector2, centre: Vector2, radius: float, aspect: float,
 ## moved to the nearest point of the outline, then 2 m inside it, so the route can end there. Inside points
 ## and a missing outline come back unchanged.
 static func keep_inside(p: Vector2, poly: PackedVector2Array, inset := 2.0) -> Vector2:
-	if poly.size() < 3 or Geometry2D.is_point_in_polygon(p, poly):
+	if poly.size() < 3 or TownMap.inside(p, poly):
 		return p
 	var best := p
 	var best_d := INF
@@ -61,7 +64,7 @@ static func keep_inside(p: Vector2, poly: PackedVector2Array, inset := 2.0) -> V
 			best = q
 	var inward := (centre - best).normalized()
 	var inside := best + inward * inset
-	return inside if Geometry2D.is_point_in_polygon(inside, poly) else best
+	return inside if TownMap.inside(inside, poly) else best
 
 ## The outline of a point-of-interest marker centred on `c`, `r` pixels from the centre to a corner: "diamond"
 ## (speed traps) or a square (landmarks and any kind added later). Unknown points are drawn as discs by the HUD.

@@ -20,6 +20,9 @@ var _d := PackedFloat64Array() ## the racing line's offsets, smoothed
 var _y := PackedFloat64Array() ## its heights, smoothed
 var _zones := PackedInt32Array()
 var _buf := PackedFloat32Array()
+var _stations := PackedFloat32Array() ## precomputed 12-float basis+origin per static station (NAN at [i*12] if degenerate)
+var _station_count := 0
+var _spacing := 5.0
 var _mm: MultiMesh
 
 func _init() -> void:
@@ -55,22 +58,48 @@ func set_track(tr: Track, from_s := 0.0, to_s := INF, k := 1.0, aero := 0.0, loo
 	_mm.visible_instance_count = 0
 	if tr == null:
 		_corner_v = PackedFloat64Array()
+		_stations = PackedFloat32Array()
+		_station_count = 0
 		return
 	_corner_v = PaceNotes.corner_profile(tr, k, aero, loose)
 	var win := maxi(2, int(round(6.0 / tr.step)))
 	_d = _smooth(tr.RLD, win)
 	_y = _smooth(tr.H, win)
+	_station_count = maxi(1, int(roundf(tr.L / WORLD.ARROW_SPACING)))
+	_spacing = tr.L / float(_station_count)
+	_stations = PackedFloat32Array()
+	_stations.resize(_station_count * 12)
+	for i in _station_count:
+		var sk := float(i) * _spacing
+		var so := i * 12
+		var pos := _point(sk)
+		var fwd := _point(sk + 1.5) - _point(sk - 1.5)
+		var flen := fwd.length()
+		if flen < 1e-4:
+			_stations[so] = NAN
+			continue
+		fwd /= flen
+		var right := fwd.cross(Vector3.UP)
+		var rlen := right.length()
+		if rlen < 1e-4:
+			_stations[so] = NAN
+			continue
+		right /= rlen
+		var up := right.cross(fwd).normalized()
+		_stations[so] = right.x; _stations[so + 1] = up.x; _stations[so + 2] = -fwd.x; _stations[so + 3] = pos.x
+		_stations[so + 4] = right.y; _stations[so + 5] = up.y; _stations[so + 6] = -fwd.y; _stations[so + 7] = pos.y
+		_stations[so + 8] = right.z; _stations[so + 9] = up.z; _stations[so + 10] = -fwd.z; _stations[so + 11] = pos.z
 
 ## The chevrons ahead of a car at s doing v m/s on grip mu.
 func update(s: float, v: float, mu: float) -> void:
-	if track == null or mode == "off" or not visible:
+	if track == null or mode == "off" or not visible or _station_count <= 0:
 		_mm.visible_instance_count = 0
 		return
 	var tr := track
 	var reach := minf(WORLD.ARROW_REACH, maxf(end_s - s, 0.0))
-	var spacing := WORLD.ARROW_SPACING
-	var first_k := ceilf((s + WORLD.ARROW_START) / spacing)
-	var s0 := first_k * spacing
+	var spacing := _spacing
+	var first_k := int(ceilf((s + WORLD.ARROW_START) / spacing))
+	var s0 := float(first_k) * spacing
 	var first_ahead := s0 - s
 	var count := clampi(int(floorf((reach - first_ahead) / spacing)) + 1, 0, WORLD.ARROW_POOL)
 	if count <= 0:
@@ -85,27 +114,18 @@ func update(s: float, v: float, mu: float) -> void:
 		if braking_only and zone == PaceNotes.BrakeZone.GREEN:
 			continue
 		var ahead := first_ahead + float(k) * spacing
-		var sk := s0 + float(k) * spacing
-		var pos := _point(sk)
-		var fwd := _point(sk + 1.5) - _point(sk - 1.5)
-		var flen := fwd.length()
-		if flen < 1e-4:
-			continue
-		fwd /= flen
-		var right := fwd.cross(Vector3.UP)
-		var rlen := right.length()
-		if rlen < 1e-4:
-			continue
-		right /= rlen
-		var up := right.cross(fwd).normalized()
-		var col := WORLD.ARROW_RED if zone == PaceNotes.BrakeZone.RED else (WORLD.ARROW_YELLOW if zone == PaceNotes.BrakeZone.YELLOW else WORLD.ARROW_GREEN)
 		var alpha := clampf(smoothstep(WORLD.ARROW_START - 1.0, WORLD.ARROW_START + 5.0, ahead) * (1.0 - smoothstep(fade_start, WORLD.ARROW_REACH, ahead)), 0.0, 1.0)
 		if alpha <= 0.01:
 			continue
+		var so := posmod(first_k + k, _station_count) * 12
+		var r0 := _stations[so]
+		if is_nan(r0):
+			continue
+		var col := WORLD.ARROW_RED if zone == PaceNotes.BrakeZone.RED else (WORLD.ARROW_YELLOW if zone == PaceNotes.BrakeZone.YELLOW else WORLD.ARROW_GREEN)
 		var o := used * 16
-		_buf[o] = right.x; _buf[o + 1] = up.x; _buf[o + 2] = -fwd.x; _buf[o + 3] = pos.x
-		_buf[o + 4] = right.y; _buf[o + 5] = up.y; _buf[o + 6] = -fwd.y; _buf[o + 7] = pos.y
-		_buf[o + 8] = right.z; _buf[o + 9] = up.z; _buf[o + 10] = -fwd.z; _buf[o + 11] = pos.z
+		_buf[o] = r0; _buf[o + 1] = _stations[so + 1]; _buf[o + 2] = _stations[so + 2]; _buf[o + 3] = _stations[so + 3]
+		_buf[o + 4] = _stations[so + 4]; _buf[o + 5] = _stations[so + 5]; _buf[o + 6] = _stations[so + 6]; _buf[o + 7] = _stations[so + 7]
+		_buf[o + 8] = _stations[so + 8]; _buf[o + 9] = _stations[so + 9]; _buf[o + 10] = _stations[so + 10]; _buf[o + 11] = _stations[so + 11]
 		_buf[o + 12] = col.r; _buf[o + 13] = col.g; _buf[o + 14] = col.b; _buf[o + 15] = alpha
 		used += 1
 	if used > 0:

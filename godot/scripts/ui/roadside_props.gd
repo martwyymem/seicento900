@@ -6,6 +6,8 @@ const ASSET_PATH := "res://models/roadside.glb"
 const WORLD_ASSETS := preload("res://scripts/ui/world_assets.gd")
 const COUNT_PER_KM := [18.0, 28.0, 40.0, 52.0]
 const MESH_NAMES := ["BushCluster", "TallGrass", "HayBale", "WaysideCross", "KilometrePost", "RallyBoard"]
+const NO_SHADOW_PARTS := ["TallGrass", "BushCluster", "KilometrePost", "WaysideCross", "HayBale"]
+const CHUNK_SIZE := 400.0
 
 static var _meshes := {}
 var world: Node3D
@@ -111,16 +113,32 @@ func set_rally(enabled: bool) -> void:
 func _add(part: String, transforms: Array[Transform3D]) -> MultiMeshInstance3D:
 	if transforms.is_empty() or not meshes().has(part):
 		return null
-	var mm := MultiMesh.new()
-	mm.transform_format = MultiMesh.TRANSFORM_3D
-	mm.mesh = meshes()[part]
-	mm.instance_count = transforms.size()
-	for i in transforms.size():
-		mm.set_instance_transform(i, transforms[i])
-	var instance := MultiMeshInstance3D.new()
-	instance.name = part
-	instance.multimesh = mm
-	instance.visibility_range_end = 650.0
-	instance.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
-	root.add_child(instance)
-	return instance
+	var no_shadow := part in NO_SHADOW_PARTS
+	var cells := {}
+	for xf in transforms:
+		var ck := Vector2i(floori(xf.origin.x / CHUNK_SIZE), floori(xf.origin.z / CHUNK_SIZE))
+		if not cells.has(ck):
+			cells[ck] = [] as Array[Transform3D]
+		(cells[ck] as Array[Transform3D]).append(xf)
+	var first: MultiMeshInstance3D = null
+	var ci := 0
+	for ck in cells:
+		var cxfs: Array[Transform3D] = cells[ck]
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.mesh = meshes()[part]
+		mm.instance_count = cxfs.size()
+		for i in cxfs.size():
+			mm.set_instance_transform(i, cxfs[i])
+		var instance := MultiMeshInstance3D.new()
+		instance.name = part if ci == 0 else "%s_%d" % [part, ci]
+		instance.multimesh = mm
+		instance.visibility_range_end = 650.0
+		instance.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_DISABLED
+		if no_shadow:
+			instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		root.add_child(instance)
+		if first == null:
+			first = instance
+		ci += 1
+	return first

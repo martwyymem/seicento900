@@ -126,6 +126,9 @@ static func set_ghost_shown(solo: bool, on: bool) -> void:
 static func _ghost_path(track: String, cond: String, car := "stock") -> String:
 	return SaveData.path("%s/%s_%s.ghost" % [GHOST_DIR, track, slot(cond, car).replace("@", "_")])
 
+const MAX_GHOST_BYTES := 16 * 1024 * 1024 ## max .ghost file size accepted from disk
+const MAX_GHOST_SAMPLES := 120000 ## max samples per ghost (100 min at DT)
+
 static func load_ghost(track: String, cond: String, car := "stock") -> PackedFloat32Array:
 	if not use_disk:
 		return _memory_ghosts.get(track, {}).get(slot(cond, car), PackedFloat32Array())
@@ -133,8 +136,31 @@ static func load_ghost(track: String, cond: String, car := "stock") -> PackedFlo
 	if not FileAccess.file_exists(path):
 		return PackedFloat32Array()
 	var f := FileAccess.open(path, FileAccess.READ)
-	var v = f.get_var() if f else null
-	return v if v is PackedFloat32Array and v.size() % STRIDE == 0 else PackedFloat32Array()
+	if f == null:
+		return PackedFloat32Array()
+	var file_len := f.get_length()
+	if file_len < 12 or file_len > MAX_GHOST_BYTES:
+		return PackedFloat32Array()
+	# Pre-validate the store_var binary header ([payload_len, Variant::Type, count]) before get_var(false)
+	# so crafted Object/Resource or garbage blobs return empty without printing engine errors.
+	var payload_len := f.get_32()
+	var var_header := f.get_32()
+	var count := f.get_32()
+	if (var_header & 0xFF) != TYPE_PACKED_FLOAT32_ARRAY or payload_len != file_len - 4 \
+			or count <= 0 or count % STRIDE != 0 or count > STRIDE * MAX_GHOST_SAMPLES \
+			or payload_len != 8 + count * 4:
+		return PackedFloat32Array()
+	f.seek(0)
+	var v = f.get_var(false)
+	if not (v is PackedFloat32Array):
+		return PackedFloat32Array()
+	var arr: PackedFloat32Array = v
+	if arr.is_empty() or arr.size() % STRIDE != 0 or arr.size() > STRIDE * MAX_GHOST_SAMPLES:
+		return PackedFloat32Array()
+	for x in arr:
+		if not is_finite(x):
+			return PackedFloat32Array()
+	return arr
 
 static func _save_ghost(track: String, cond: String, samples: PackedFloat32Array, car := "stock") -> void:
 	if not use_disk:

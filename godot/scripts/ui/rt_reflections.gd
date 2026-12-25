@@ -27,11 +27,11 @@ var _static_top := PackedByteArray()
 var _static_pending := false
 var _half := RID() ## one traced sample per 2x2 block (see rt_reflections.glsl), for the internal size
 var _half_size := Vector2i.ZERO
+var _pipeline_attempted := false
 
 func _init() -> void:
 	effect_callback_type = EFFECT_CALLBACK_TYPE_POST_TRANSPARENT
 	needs_normal_roughness = true
-	RenderingServer.call_on_render_thread(_create_pipeline)
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE and _rd:
@@ -113,8 +113,15 @@ func _upload_tail(name: String, head: PackedByteArray, tail: PackedByteArray, fr
 	return entry[0]
 
 func _render_callback(_callback_type: int, render_data: RenderData) -> void:
-	if not _pipeline.is_valid():
+	if not enabled:
 		return
+	if not _pipeline.is_valid():
+		if _pipeline_attempted:
+			return
+		_pipeline_attempted = true
+		_create_pipeline()
+		if not _pipeline.is_valid():
+			return
 	var scene_buffers := render_data.get_render_scene_buffers() as RenderSceneBuffersRD
 	var scene_data := render_data.get_render_scene_data()
 	if not scene_buffers or not scene_data:

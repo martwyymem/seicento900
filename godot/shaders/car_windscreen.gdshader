@@ -3,10 +3,10 @@
 // 1.3 frosted white (the laminate crazed all over), grown from crack_at, the model-space point of the first blow.
 // The environment reflection (car_coat.gdshader) is added as the next pass.
 shader_type spatial;
-render_mode blend_mix, depth_draw_opaque, cull_disabled, specular_schlick_ggx;
+render_mode blend_mix, depth_draw_opaque, cull_back, specular_schlick_ggx;
 #include "res://shaders/car_damage.gdshaderinc"
 
-uniform vec4 tint : source_color = vec4(0.01, 0.014, 0.018, 0.56);
+uniform vec4 tint : source_color = vec4(0.01, 0.014, 0.018, 0.38);
 instance uniform float crack : instance_index(5) = 0.0;
 instance uniform vec3 crack_at : instance_index(6) = vec3(0.0, 1.0, -0.8);
 

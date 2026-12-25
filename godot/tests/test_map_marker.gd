@@ -94,11 +94,32 @@ func _check_inside(errors: Array[String]) -> void:
 		errors.append("a waypoint inside the play area stays where it was put")
 	for far in [Vector2(3000, 200), Vector2(-400, -400), Vector2(900, 900), Vector2(500, 5000)]:
 		var q := MapMarker.keep_inside(far, poly)
-		if not Geometry2D.is_point_in_polygon(q, poly):
+		if not TownMap.inside(q, poly):
 			errors.append("%s lands at %s, outside the play area" % [far, q])
 		# and it is the nearest edge, not somewhere arbitrary
 		if q.distance_to(far) > far.distance_to(Vector2(500, 400)) + 0.1:
 			errors.append("%s moved further than the centre would be: %s" % [far, q])
+	# Vertex-collinear horizontal rays (exact vertex Y = 500): inside stays put, outside is pulled inside
+	# without Geometry2D.is_point_in_polygon's corner-ray miscount.
+	for p_in in [Vector2(300, 500), Vector2(500, 500)]:
+		if MapMarker.keep_inside(p_in, poly) != p_in:
+			errors.append("vertex-collinear interior point %s should stay unchanged, got %s" % [p_in, MapMarker.keep_inside(p_in, poly)])
+	for p_out in [Vector2(-200, 500), Vector2(1200, 500)]:
+		var q := MapMarker.keep_inside(p_out, poly)
+		if q == p_out or not TownMap.inside(q, poly):
+			errors.append("vertex-collinear exterior point %s should be pulled inside, got %s" % [p_out, q])
+	# Concave polygon with a reflex vertex at y = 700: horizontal rays grazing the peak classify accurately
+	var notch := PackedVector2Array([
+		Vector2(0, 0), Vector2(1000, 0), Vector2(1000, 1000),
+		Vector2(600, 1000), Vector2(500, 700), Vector2(400, 1000), Vector2(0, 1000),
+	])
+	for p_in in [Vector2(200, 700), Vector2(800, 700)]:
+		if MapMarker.keep_inside(p_in, notch) != p_in:
+			errors.append("reflex-vertex collinear interior point %s should stay unchanged, got %s" % [p_in, MapMarker.keep_inside(p_in, notch)])
+	for p_out in [Vector2(-200, 700), Vector2(1200, 700), Vector2(500, 705)]:
+		var q := MapMarker.keep_inside(p_out, notch)
+		if q == p_out or not TownMap.inside(q, notch):
+			errors.append("reflex-vertex exterior point %s should be pulled inside, got %s" % [p_out, q])
 	if MapMarker.keep_inside(Vector2(9, 9), PackedVector2Array()) != Vector2(9, 9):
 		errors.append("no outline: the waypoint is left alone")
 

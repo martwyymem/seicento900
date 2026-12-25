@@ -14,7 +14,7 @@ const FOV_MAX := 18.0 ## degrees added at FOV_TOP
 const FOV_FROM := 30.0 ## km/h where the widening starts
 const FOV_TOP := 220.0 ## km/h where it is full
 const BLUR_FROM := 60.0 ## km/h where the speed blur starts
-const BLUR_TOP := 200.0 ## km/h where it is full
+const BLUR_TOP := 165.0 ## km/h where it is full
 const BLUR_MAX := 1.0
 
 static var fov_bonus := 0.0

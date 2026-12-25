@@ -7,7 +7,7 @@
 shader_type spatial;
 render_mode blend_mix, depth_draw_opaque, cull_back;
 
-uniform vec3 asphalt_color : source_color = vec3(0.19, 0.195, 0.205);
+uniform vec3 asphalt_color : source_color = vec3(0.085, 0.088, 0.095);
 uniform vec3 asphalt_old_color : source_color = vec3(0.3, 0.3, 0.3);
 uniform vec3 sett_color : source_color = vec3(0.42, 0.4, 0.38);
 uniform vec3 gravel_color : source_color = vec3(0.5, 0.45, 0.36);
@@ -58,13 +58,13 @@ void fragment() {
 	float lanes = max(1.0, floor(COLOR.b * 8.0 + 0.5));
 	bool oneway = COLOR.a > 0.5;
 	vec2 p = world_pos.xz;
+	float px = length(fwidth(p)); // metres per pixel: detail finer than a pixel fades out instead of shimmering
 	float g1 = texture(grain, p * 0.37).r;
 	float g2 = texture(grain, p * 0.043).r;
-	float g3 = texture(grain, p * 2.9).r;
-	float px = length(fwidth(p)); // metres per pixel: detail finer than a pixel fades out instead of shimmering
+	float g3 = px < 0.08 ? texture(grain, p * 2.9).r : 0.5;
 	vec3 col;
 	float rough = 0.88;
-	vec3 nmap = texture(grain_normal, p * 0.9).xyz;
+	vec3 nmap;
 	float nmap_depth = 0.35;
 	float spark = 0.0;
 	float pores = 0.5;
@@ -79,11 +79,16 @@ void fragment() {
 			col = mix(col, texture(albedo_tex, p * tex_scale).rgb * 0.75, 0.45);
 			nmap = texture(normal_tex, p * tex_scale).xyz;
 			nmap_depth = 0.45;
+		} else {
+			nmap = texture(grain_normal, p * 0.9).xyz;
 		}
 		// aggregate: pale stones against dark binder, a tangent normal and rare glints (mipmaps average them away)
 		vec4 mi = texture(surf_micro, p);
-		vec4 mi2 = texture(surf_micro, mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8)) * p * 0.41 + 0.27);
-		micro_n = vec3(mi.gb - 0.5, 0.0) + vec3(mi2.gb - 0.5, 0.0) * 0.6;
+		micro_n = vec3(mi.gb - 0.5, 0.0);
+		if (px < 0.08) {
+			vec4 mi2 = texture(surf_micro, mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8)) * p * 0.41 + 0.27);
+			micro_n += vec3(mi2.gb - 0.5, 0.0) * 0.6;
+		}
 		spark = mi.a;
 		// cloudy older and newer surface, cracks, stains
 		vec4 ma = texture(surf_macro, p * 0.25);
@@ -92,7 +97,6 @@ void fragment() {
 		float cloud = ma.r * 0.6 + mb.r * 0.4;
 		col *= 0.8 + 0.4 * cloud;
 		col *= 0.62 + 0.8 * mi.r;
-		col *= 1.22;
 		col *= 0.9 + 0.2 * (g1 - 0.5) + 0.06 * (g3 - 0.5);
 		// sun-bleached older surface in patches (soft, not blotches), darker tar repairs
 		float old = smoothstep(0.58, 0.85, g2);
@@ -118,7 +122,8 @@ void fragment() {
 		rough = mix(rough, 0.78, inside * 0.5);
 		crack *= 1.0 - inside;
 		// the cars' wheels polish two darker, oilier tracks in each lane
-		wheel_zone = exp(-pow((abs(abs(x) - half_w * 0.5) - 0.78) / 0.4, 2.0)) * step(half_w, 5.6);
+		float wd = (abs(abs(x) - half_w * 0.5) - 0.78) / 0.4;
+		wheel_zone = exp(-wd * wd) * step(half_w, 5.6);
 		float oil = smoothstep(0.35, 0.8, ma.b) * (0.5 + wheel_zone);
 		col *= 1.0 - 0.16 * wheel_zone - 0.35 * oil * 0.5;
 		rough -= 0.1 * wheel_zone + 0.12 * oil;
@@ -131,6 +136,7 @@ void fragment() {
 		rough += 0.06 * gutter;
 		col *= 1.0 - 0.1 * smoothstep(1.5, 0.0, half_w - abs(x)) * (1.0 - old);
 	} else if (surf < 0.75) {
+		nmap = texture(grain_normal, p * 0.9).xyz;
 		// setts in courses (ul. Dworcowa's old cobbles, the yards): stones about 0.12 x 0.18 m
 		vec2 q = vec2(s / 0.18, x / 0.12);
 		q.x += step(1.0, mod(floor(q.y), 2.0)) * 0.5;
@@ -141,6 +147,7 @@ void fragment() {
 		rough = 0.8;
 		nmap_depth = 0.8;
 	} else {
+		nmap = texture(grain_normal, p * 0.9).xyz;
 		col = gravel_color * (0.7 + 0.45 * g1 + 0.2 * g3);
 		// the two wheel ruts and the grass between them
 		float rut = band(x, half_w * 0.45, 0.7) + band(x, -half_w * 0.45, 0.7);
@@ -213,35 +220,42 @@ void fragment() {
 	rough = mix(rough, 0.9, clamp(crack + sealed, 0.0, 1.0));
 
 	// rain: darker, glossier, with standing water in the dips of the wheel tracks and along the gutters
-	float dip = clamp(smoothstep(0.62, 0.8, g2) + 0.55 * gutter + 0.35 * wheel_zone * smoothstep(0.4, 0.6, pores), 0.0, 1.0);
-	float puddle = wet * smoothstep(0.35, 0.8, dip) * (1.0 - smoothstep(half_w - 0.3, half_w, abs(x)));
-	puddle = max(puddle, wet * pot); // the holes fill first
 	float w = wet * (surf < 0.75 ? 1.0 : 0.85);
-	// natural capillary damp darkening halo right around puddle rims
-	float puddle_rim = smoothstep(0.22, 0.46, dip) * (1.0 - smoothstep(0.45, 0.82, dip)) * smoothstep(0.25, 0.55, w) * (1.0 - snow * 0.8);
-	col *= mix(1.0, 0.55, w);
-	col *= 1.0 - 0.18 * puddle_rim;
-	col = mix(col, col * 0.86, puddle * (1.0 - snow * 0.8));
-	// a wet film is a sheen, not a mirror, and macro pores keep it subtly uneven by day while staying steady under night lamps
-	rough = mix(rough, mix(0.3, 0.16, night) + 0.06 * (pores - 0.5) * (1.0 - 0.7 * night), w * 0.8);
-	rough = mix(rough, mix(0.04, 0.025, night), puddle);
-	// subtle grazing-angle Fresnel sky/wet-sheen lift on wet roads (smooth geometric NORMAL avoids aggregate glitter)
-	float ndv = clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0);
-	float wet_fres = pow(1.0 - ndv, 4.0);
-	float sheen_w = smoothstep(0.25, 0.75, w) * (1.0 - snow * 0.85) * (surf < 0.75 ? 1.0 : 0.35);
-	vec3 sheen_tint = mix(vec3(0.14, 0.17, 0.21), vec3(0.03, 0.045, 0.07), night);
-	col += sheen_tint * wet_fres * sheen_w * (0.55 + 0.45 * puddle) * 0.52;
-	spark *= 1.0 - w;
-	// rain rings in the puddles
+	float puddle = 0.0;
+	float wet_fres = 0.0;
+	float sheen_w = 0.0;
 	vec2 ringv = vec2(0.0);
-	if (rain > 0.02 && puddle > 0.05) {
-		vec2 rp = p * 4.0;
-		vec2 rid = floor(rp);
-		vec2 rf = fract(rp) - 0.5;
-		float t = fract(TIME * 1.3 + hash12(rid) * 7.0);
-		float r = length(rf + (vec2(hash12(rid + 3.1), hash12(rid + 7.7)) - 0.5) * 0.4);
-		float ring = sin((r - t * 0.4) * 60.0) * smoothstep(0.04, 0.0, abs(r - t * 0.4)) * (1.0 - t) * step(hash12(rid + 1.3), 0.5);
-		ringv = normalize(rf + 1e-4) * ring * 0.12 * rain * puddle;
+	if (wet > 0.001) {
+		float dip = clamp(smoothstep(0.62, 0.8, g2) + 0.55 * gutter + 0.35 * wheel_zone * smoothstep(0.4, 0.6, pores), 0.0, 1.0);
+		puddle = wet * smoothstep(0.35, 0.8, dip) * (1.0 - smoothstep(half_w - 0.3, half_w, abs(x)));
+		puddle = max(puddle, wet * pot); // the holes fill first
+		// natural capillary damp darkening halo right around puddle rims
+		float puddle_rim = smoothstep(0.22, 0.46, dip) * (1.0 - smoothstep(0.45, 0.82, dip)) * smoothstep(0.25, 0.55, w) * (1.0 - snow * 0.8);
+		col *= mix(1.0, 0.55, w);
+		col *= 1.0 - 0.18 * puddle_rim;
+		col = mix(col, col * 0.86, puddle * (1.0 - snow * 0.8));
+		// a wet film is a sheen, not a mirror, and macro pores keep it subtly uneven by day while staying steady under night lamps
+		rough = mix(rough, mix(0.3, 0.16, night) + 0.06 * (pores - 0.5) * (1.0 - 0.7 * night), w * 0.8);
+		rough = mix(rough, mix(0.04, 0.025, night), puddle);
+		// subtle grazing-angle Fresnel sky/wet-sheen lift on wet roads (smooth geometric NORMAL avoids aggregate glitter)
+		float ndv = clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0);
+		float one_m_ndv = 1.0 - ndv;
+		float f2 = one_m_ndv * one_m_ndv;
+		wet_fres = f2 * f2;
+		sheen_w = smoothstep(0.25, 0.75, w) * (1.0 - snow * 0.85) * (surf < 0.75 ? 1.0 : 0.35);
+		vec3 sheen_tint = mix(vec3(0.14, 0.17, 0.21), vec3(0.03, 0.045, 0.07), night);
+		col += sheen_tint * wet_fres * sheen_w * (0.55 + 0.45 * puddle) * 0.52;
+		spark *= 1.0 - w;
+		// rain rings in the puddles
+		if (rain > 0.02 && puddle > 0.05) {
+			vec2 rp = p * 4.0;
+			vec2 rid = floor(rp);
+			vec2 rf = fract(rp) - 0.5;
+			float t = fract(TIME * 1.3 + hash12(rid) * 7.0);
+			float r = length(rf + (vec2(hash12(rid + 3.1), hash12(rid + 7.7)) - 0.5) * 0.4);
+			float ring = sin((r - t * 0.4) * 60.0) * smoothstep(0.04, 0.0, abs(r - t * 0.4)) * (1.0 - t) * step(hash12(rid + 1.3), 0.5);
+			ringv = normalize(rf + 1e-4) * ring * 0.12 * rain * puddle;
+		}
 	}
 	if (snow > 0.01) {
 		float wheel = band(x, half_w * 0.5, 1.2) + band(x, -half_w * 0.5, 1.2);
@@ -261,7 +275,7 @@ void fragment() {
 	ALBEDO = col;
 	// only real rain makes a mirror: the night's dew under the lamps and headlights keeps a matte floor, or every
 	// facet of the surface throws a sub-pixel glint that a temporal upscaler turns into flicker
-	ROUGHNESS = clamp(rough, mix(0.42, 0.02, smoothstep(0.3, 0.6, wet)), 1.0);
+	ROUGHNESS = clamp(rough, mix(0.28, 0.02, smoothstep(0.3, 0.6, wet)), 1.0);
 	SPECULAR = spec_k;
 	NORMAL_MAP = vec3(0.5 + bump.x, 0.5 + bump.y, 1.0);
 	NORMAL_MAP_DEPTH = 1.0;

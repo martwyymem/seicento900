@@ -39,6 +39,7 @@ var _swatches: HFlowContainer
 var _paint_name: Label
 var _keys: Label
 var _stick := [0, 0]
+var _quality := 2
 static var _figures := {}
 
 ## Opens the garage over `parent` on the car `key` in `paint`. look: {number, finish, stripes} for the preview.
@@ -331,6 +332,11 @@ func _draw_backdrop() -> void:
 	_bg_glow.draw_rect(Rect2(0.0, 0.0, size.x, 3.0), Color(neon, 0.75))
 	_bg_glow.draw_rect(Rect2(0.0, size.y - 3.0, size.x, 3.0), Color(hot, 0.75))
 
+func set_quality(level: int) -> void:
+	_quality = clampi(level, 0, 3)
+	if is_instance_valid(_view):
+		_view.msaa_3d = Viewport.MSAA_DISABLED if _quality == 0 else (Viewport.MSAA_4X if _quality >= 3 else Viewport.MSAA_2X)
+
 func _build_preview() -> void:
 	var neon := HudLayout.neon_primary()
 	var hot := HudLayout.neon_hot()
@@ -345,7 +351,8 @@ func _build_preview() -> void:
 	_view = SubViewport.new()
 	_view.own_world_3d = true
 	_view.transparent_bg = true
-	_view.msaa_3d = Viewport.MSAA_4X
+	_view.positional_shadow_atlas_size = 0
+	set_quality(_quality)
 	_view_box.add_child(_view)
 	var env := WorldEnvironment.new()
 	var e := Environment.new()

@@ -83,6 +83,15 @@ var road_rank := PackedInt32Array()
 var _seg_road := PackedInt32Array()
 var _seg_i := PackedInt32Array()
 var _seg_cells := {} ## int cell -> PackedInt32Array of segment ids
+var _deck_cells := {} ## int cell -> PackedInt32Array of segment ids with non-empty road_z
+
+# fast play-area grid (built from play_inset): 0 strictly outside, 1 strictly inside, 2 boundary cell
+const PLAY_CELL := 64.0
+var _play_x0 := 0.0
+var _play_y0 := 0.0
+var _play_nx := 0
+var _play_ny := 0
+var _play_grid := PackedByteArray()
 
 # graph (GPS, traffic)
 var node_pos := {} ## node id -> Vector2
@@ -93,9 +102,11 @@ var buildings: Array = [] ## raw entries [kind, height, levels, roof, flat ring,
 var bld_rings: Array[PackedVector2Array] = []
 var bld_rect: Array[Rect2] = []
 var bld_faces := {} ## bi -> the walls drawn where they are not the OSM ring (TownBuilder: set_building_faces)
+var _bld_faces_cache := {} ## bi -> cached OSM-derived building faces (kept separate from bld_faces!)
 var _bld_cells := {} ## int cell -> PackedInt32Array of building ids
 var _post_cells := {} ## int cell -> PackedVector3Array (x, y, radius) of trees, lamps and posts
-var _parapet_cells := {} ## int cell -> PackedFloat32Array (ax, ay, bx, by, half thickness, deck height above sea level)
+var _parapets_data := PackedFloat32Array() ## 6 floats per parapet: ax, ay, bx, by, half thickness, deck height
+var _parapet_cells := {} ## int cell -> PackedInt32Array of parapet indices into _parapets_data
 var _pier_cells := {} ## int cell -> PackedFloat32Array (x, y, radius, top height above sea level)
 var piers: Array = [] ## [Vector2 position, top height above sea level] of every bridge pier, same ones TownBuilder draws
 var _pier_keys := {} ## road * 100000 + segment -> true where TownBuilder draws a pier
@@ -103,6 +114,8 @@ var tunnels: Array = [] ## underpasses through railway embankments, see _load_tu
 var rail_pts: Array[PackedVector2Array] = []
 var _rail_cells := {} ## int cell -> PackedInt32Array of line * 100000 + point index
 var _wall_cells := {} ## int cell -> PackedFloat32Array (ax, ay, bx, by, half thickness)
+const WCELL := 128.0 ## metres: spatial hash cell for water_rings
+var _water_cells := {} ## int cell -> PackedInt32Array of water_rings indices
 var water_rings: Array[PackedVector2Array] = []
 var water_rects: Array[Rect2] = []
 var water_level := PackedFloat32Array()
@@ -169,6 +182,7 @@ func _view() -> TownMap:
 		v.set(n, get(n))
 	v._halves = _halves.duplicate()
 	v._road_polys = {}
+	v._bld_faces_cache = {}
 	return v
 
 ## A share of the load on a worker thread. High priority: the open world loads the map from a high-priority task of
@@ -327,6 +341,7 @@ func _from_raw() -> bool:
 	if play.size() >= 3:
 		var inset := Geometry2D.offset_polygon(play, -EDGE_INSET)
 		play_inset = inset[0] if not inset.is_empty() else play
+		_build_play_grid()
 	var t: Dictionary = raw.terrain
 	tx0 = t.x0
 	ty0 = t.y0
@@ -352,6 +367,7 @@ func _from_raw() -> bool:
 	var water_task := _task(_build_bed_mask.bind(bed_rings)) # (the roads keep their banks)
 	WorkerThreadPool.wait_for_task_completion(buildings_task)
 	_mark_pavements()
+	_mark_seg_pave_no_level()
 	_load_rails()
 	# the fences, and the bridges' parapets and piers, are cut and placed where streets run (road_at) while the
 	# pavements' shapes are cut: each on a view of this map whose road_halves() cache is its own. What a view adds to
@@ -371,6 +387,7 @@ func _from_raw() -> bool:
 	_load_tunnels()
 	_add_tunnel_walls()
 	WorkerThreadPool.wait_for_task_completion(bridges_task)
+	_parapets_data = bridge_view._parapets_data
 	_merge_halves(bridge_view)
 	areas = raw.get("areas", [])
 	places = raw.get("places", [])
@@ -473,6 +490,7 @@ func _load_roads() -> void:
 			for zv in r.z:
 				zmax = maxf(zmax, float(zv))
 			half = maxf(half, float(r.w) * 0.5 + zmax * EMBANKMENT + CONE_REACH) # (+: a cone's foot downhill)
+		var has_z := not road_z[ri].is_empty()
 		for i in pts.size() - 1:
 			var sid := _seg_road.size()
 			_seg_road.append(ri)
@@ -489,6 +507,10 @@ func _load_roads() -> void:
 					if not _seg_cells.has(ck):
 						_seg_cells[ck] = PackedInt32Array()
 					_seg_cells[ck].append(sid)
+					if has_z:
+						if not _deck_cells.has(ck):
+							_deck_cells[ck] = PackedInt32Array()
+						_deck_cells[ck].append(sid)
 		# graph edges between consecutive junctions
 		for m in range(marks.size() - 1):
 			var ia := int(marks[m][0])
@@ -508,6 +530,7 @@ func _load_roads() -> void:
 				node_edges[nb] = []
 			node_edges[na].append([nb, ri, ia, ib, seg_len, true])
 			node_edges[nb].append([na, ri, ib, ia, seg_len, road_oneway[ri] == 0])
+	prime_segments()
 
 ## Height of a road's deck over the ground at point index i + t towards i + 1.
 ## Which streets have pavements, and the pavements themselves: one band per run of street between junctions,
@@ -1042,49 +1065,198 @@ func deck_at(ri: int, i: int, t: float) -> float:
 		return 0.0
 	return lerpf(z[i], z[mini(i + 1, z.size() - 1)], t)
 
+## Zero-alloc result struct for road_at_hit() (caller owns an instance so TownMap stays thread-safe).
+class RoadHit:
+	var road := -1
+	var i := 0
+	var t := 0.0
+	var dist := 0.0
+	var half := 0.0
+	var deck := 0.0
+	var level := 0.0
+	var height := 0.0
+	var surface := 0
+	var gravel := 0
+
 ## The road under a map point, picking among overlapping decks the one closest to the height z_ref (a car's
 ## current height, or -INF for the lowest). {} when on no road. Keys: road, i (segment), t, dist (from the
 ## centreline, signed + right of travel), half, deck (height over ground), surface, height (absolute).
 func road_at(x: float, y: float, z_ref := -INF, reach := 0.0) -> Dictionary:
-	var ck := _cell_key(int(floor(x / CELL)), int(floor(y / CELL)))
-	if not _seg_cells.has(ck):
-		return {}
-	var best := {}
+	var out := {}
+	road_at_into(x, y, out, z_ref, reach)
+	return out
+
+## Zero-alloc road_at(): writes the same keys into `out` in place (or clears `out` on miss) and returns true on hit.
+func road_at_into(x: float, y: float, out: Dictionary, z_ref := -INF, reach := 0.0) -> bool:
+	var hit := RoadHit.new()
+	if not road_at_hit(x, y, hit, z_ref, reach):
+		if not out.is_empty():
+			out.clear()
+		return false
+	out["road"] = hit.road
+	out["i"] = hit.i
+	out["t"] = hit.t
+	out["dist"] = hit.dist
+	out["half"] = hit.half
+	out["deck"] = hit.deck
+	out["surface"] = hit.surface
+	out["gravel"] = hit.gravel
+	out["level"] = hit.level
+	out["height"] = hit.height
+	return true
+
+## Zero-Dict, thread-safe road_at(): writes typed fields into caller-owned `out` and returns true on hit.
+func road_at_hit(x: float, y: float, out: RoadHit, z_ref := -INF, reach := 0.0) -> bool:
+	var ck := (int(floor(x / CELL)) + 4096) * 8192 + (int(floor(y / CELL)) + 4096)
+	var cell = _seg_cells.get(ck)
+	if cell == null:
+		out.road = -1
+		return false
+	var sids: PackedInt32Array = cell
+	var best_ri := -1
+	var best_i := 0
+	var best_t := 0.0
+	var best_d := 0.0
+	var best_side := 0.0
+	var best_half := 0.0
+	var best_deck := 0.0
+	var best_lv := 0.0
 	var best_score := INF
-	var p := Vector2(x, y)
-	for sid in _seg_cells[ck]:
-		var ri := _seg_road[sid]
-		var i := _seg_i[sid]
-		var pts := road_pts[ri]
-		var a := pts[i]
-		var b := pts[i + 1]
-		var ab := b - a
-		var l2 := ab.length_squared()
-		var t := 0.0 if l2 < 1e-6 else clampf((p - a).dot(ab) / l2, 0.0, 1.0)
-		var q := a + ab * t
-		var d := p.distance_to(q)
-		var half := road_w[ri] * 0.5
-		if d > half + reach:
-			continue
-		half = half_at(ri, i, t)
-		if d > half + reach:
-			continue
-		var deck := deck_across(deck_at(ri, i, t), p, q)
-		var lv := level_extra(ri, p, q, ab, deck)
-		var score := d * 0.02 - road_rank[ri] * 0.001
-		if z_ref > -INF:
-			var h := ground(x, y) + deck + lv + road_lift(ri) # the surface's height, as "height" below and the car's z have it
-			score += absf(h - z_ref)
-		else:
-			score += deck * 10.0
-		if score < best_score:
-			best_score = score
-			var side := signf(ab.x * (p.y - a.y) - ab.y * (p.x - a.x))
-			best = {"road": ri, "i": i, "t": t, "dist": d * side, "half": half, "deck": deck,
-				"surface": road_surface[ri], "gravel": road_gravel[ri], "level": lv}
-	if not best.is_empty():
-		best["height"] = ground(x, y) + float(best.deck) + float(best.level) + road_lift(int(best.road))
-	return best
+	var has_z_ref := z_ref > -INF
+	var g_ready := false
+	var g_xy := 0.0
+	if _segs_built:
+		var seg_a := _seg_a
+		var seg_ab := _seg_ab
+		var seg_l2 := _seg_l2
+		var seg_hw := _seg_hw
+		var seg_h0 := _seg_h0
+		var seg_h1 := _seg_h1
+		var seg_z0 := _seg_z0
+		var seg_z1 := _seg_z1
+		var seg_no_lv := _seg_no_level
+		var seg_road := _seg_road
+		var seg_i := _seg_i
+		var r_rank := road_rank
+		var r_pave := road_pave
+		var r_pave_n := r_pave.size()
+		for sid in sids:
+			var max_r := seg_hw[sid] + reach
+			if max_r < 0.0:
+				continue
+			var a := seg_a[sid]
+			var ab := seg_ab[sid]
+			var l2 := seg_l2[sid]
+			var pax := x - a.x
+			var pay := y - a.y
+			var t := 0.0 if l2 < 1e-6 else clampf((pax * ab.x + pay * ab.y) / l2, 0.0, 1.0)
+			var qx := a.x + ab.x * t
+			var qy := a.y + ab.y * t
+			var dx := x - qx
+			var dy := y - qy
+			var d2 := dx * dx + dy * dy
+			if d2 > max_r * max_r:
+				continue
+			var half := lerpf(seg_h0[sid], seg_h1[sid], t)
+			var hr := half + reach
+			if hr < 0.0 or d2 > hr * hr:
+				continue
+			var d := sqrt(d2)
+			var ri := seg_road[sid]
+			var z0 := seg_z0[sid]
+			var z1 := seg_z1[sid]
+			var deck := 0.0 if (z0 == 0.0 and z1 == 0.0) else lerpf(z0, z1, t)
+			if deck > DECK_LEVEL_FROM:
+				if not g_ready:
+					g_xy = ground(x, y)
+					g_ready = true
+				deck += smoothstep(DECK_LEVEL_FROM, DECK_LEVEL_TO, deck) * (ground(qx, qy) - g_xy)
+			var lv := 0.0
+			if seg_no_lv[sid] == 0 and (ri >= r_pave_n or r_pave[ri] == 0):
+				lv = level_extra(ri, Vector2(x, y), Vector2(qx, qy), ab, deck)
+			var score := d * 0.02 - r_rank[ri] * 0.001
+			if has_z_ref:
+				if not g_ready:
+					g_xy = ground(x, y)
+					g_ready = true
+				var h := g_xy + deck + lv + (ROAD_LIFT + r_rank[ri] * ROAD_RANK_LIFT)
+				score += absf(h - z_ref)
+			else:
+				score += deck * 10.0
+			if score < best_score:
+				best_score = score
+				best_ri = ri
+				best_i = seg_i[sid]
+				best_t = t
+				best_d = d
+				best_side = signf(ab.x * pay - ab.y * pax)
+				best_half = half
+				best_deck = deck
+				best_lv = lv
+	else:
+		var p := Vector2(x, y)
+		for sid in sids:
+			var ri := _seg_road[sid]
+			var i := _seg_i[sid]
+			var pts := road_pts[ri]
+			var a := pts[i]
+			var ab := pts[i + 1] - a
+			var l2 := ab.length_squared()
+			var max_r := road_w[ri] * 0.5 + reach
+			if max_r < 0.0:
+				continue
+			var pax := x - a.x
+			var pay := y - a.y
+			var t := 0.0 if l2 < 1e-6 else clampf((pax * ab.x + pay * ab.y) / l2, 0.0, 1.0)
+			var qx := a.x + ab.x * t
+			var qy := a.y + ab.y * t
+			var dx := x - qx
+			var dy := y - qy
+			var d2 := dx * dx + dy * dy
+			if d2 > max_r * max_r:
+				continue
+			var d := sqrt(d2)
+			var half := half_at(ri, i, t)
+			if d > half + reach:
+				continue
+			var q := Vector2(qx, qy)
+			var deck := deck_across(deck_at(ri, i, t), p, q)
+			var lv := level_extra(ri, p, q, ab, deck)
+			var score := d * 0.02 - road_rank[ri] * 0.001
+			if has_z_ref:
+				if not g_ready:
+					g_xy = ground(x, y)
+					g_ready = true
+				var h := g_xy + deck + lv + road_lift(ri)
+				score += absf(h - z_ref)
+			else:
+				score += deck * 10.0
+			if score < best_score:
+				best_score = score
+				best_ri = ri
+				best_i = i
+				best_t = t
+				best_d = d
+				best_side = signf(ab.x * pay - ab.y * pax)
+				best_half = half
+				best_deck = deck
+				best_lv = lv
+	if best_ri < 0:
+		out.road = -1
+		return false
+	if not g_ready:
+		g_xy = ground(x, y)
+	out.road = best_ri
+	out.i = best_i
+	out.t = best_t
+	out.dist = best_d * best_side
+	out.half = best_half
+	out.deck = best_deck
+	out.surface = road_surface[best_ri]
+	out.gravel = road_gravel[best_ri]
+	out.level = best_lv
+	out.height = g_xy + best_deck + best_lv + (ROAD_LIFT + road_rank[best_ri] * ROAD_RANK_LIFT)
+	return true
 
 ## Whether road_at(x, y, any z_ref, reach) finds a road: the same test, stopping at the first segment that passes it
 ## and building no result (TownBuilder asks this hundreds of thousands of times a build). With prime_segments() made,
@@ -1093,18 +1265,33 @@ func on_road(x: float, y: float, reach := 0.0) -> bool:
 	if not _segs_built:
 		return not road_at(x, y, -INF, reach).is_empty()
 	var ck := (int(floor(x / CELL)) + 4096) * 8192 + (int(floor(y / CELL)) + 4096) # _cell_key, inlined
-	if not _seg_cells.has(ck):
+	var cell = _seg_cells.get(ck)
+	if cell == null:
 		return false
-	var p := Vector2(x, y)
-	for sid in _seg_cells[ck]:
-		var a := _seg_a[sid]
-		var ab := _seg_ab[sid]
-		var l2 := _seg_l2[sid]
-		var t := 0.0 if l2 < 1e-6 else clampf((p - a).dot(ab) / l2, 0.0, 1.0)
-		var d := p.distance_to(a + ab * t)
-		if d > _seg_hw[sid] + reach:
+	var sids: PackedInt32Array = cell
+	var seg_a := _seg_a
+	var seg_ab := _seg_ab
+	var seg_l2 := _seg_l2
+	var seg_hw := _seg_hw
+	var seg_h0 := _seg_h0
+	var seg_h1 := _seg_h1
+	for sid in sids:
+		var max_r := seg_hw[sid] + reach
+		if max_r < 0.0:
 			continue
-		if d <= half_at(_seg_road[sid], _seg_i[sid], t) + reach:
+		var a := seg_a[sid]
+		var ab := seg_ab[sid]
+		var l2 := seg_l2[sid]
+		var pax := x - a.x
+		var pay := y - a.y
+		var t := 0.0 if l2 < 1e-6 else clampf((pax * ab.x + pay * ab.y) / l2, 0.0, 1.0)
+		var dx := x - (a.x + ab.x * t)
+		var dy := y - (a.y + ab.y * t)
+		var d2 := dx * dx + dy * dy
+		if d2 > max_r * max_r:
+			continue
+		var h := lerpf(seg_h0[sid], seg_h1[sid], t) + reach
+		if h >= 0.0 and d2 <= h * h:
 			return true
 	return false
 
@@ -1112,9 +1299,14 @@ var _seg_a := PackedVector2Array() ## (prime_segments: per segment its start, st
 var _seg_ab := PackedVector2Array()
 var _seg_l2 := PackedFloat64Array()
 var _seg_hw := PackedFloat64Array()
+var _seg_h0 := PackedFloat32Array()
+var _seg_h1 := PackedFloat32Array()
+var _seg_z0 := PackedFloat32Array()
+var _seg_z1 := PackedFloat32Array()
+var _seg_no_level := PackedByteArray()
 var _segs_built := false
 
-## Builds on_road's per-segment arrays. Call where no other thread reads the map (TownBuilder._prime_map).
+## Builds on_road's and road_at_hit's per-segment arrays. Call where no other thread reads the map.
 func prime_segments() -> void:
 	if _segs_built:
 		return
@@ -1123,75 +1315,152 @@ func prime_segments() -> void:
 	_seg_ab.resize(n)
 	_seg_l2.resize(n)
 	_seg_hw.resize(n)
+	_seg_h0.resize(n)
+	_seg_h1.resize(n)
+	_seg_z0.resize(n)
+	_seg_z1.resize(n)
+	_seg_no_level.resize(n)
+	var has_terrain := not th.is_empty() and tnx >= 2 and tny >= 2
+	var cross_cap := CROSS_MAX * tstep * 0.999
 	for sid in n:
 		var ri := _seg_road[sid]
-		var i := _seg_i[sid]
-		var pts := road_pts[ri]
-		var ab := pts[i + 1] - pts[i]
-		_seg_a[sid] = pts[i]
-		_seg_ab[sid] = ab
-		_seg_l2[sid] = ab.length_squared()
-		_seg_hw[sid] = road_w[ri] * 0.5
-	_segs_built = true
-
-## Every road deck under a map point (for the car's vertical contact: it may be on a bridge or under it):
-## [road, deck height over ground, distance beyond the edge (< 0 inside), direction, offset from the centreline, bridge
-## (or a deck drawn on piers), beyond the road's end, on its first or last segment].
-func decks_at(x: float, y: float, reach: float) -> Array:
-	var ck := _cell_key(int(floor(x / CELL)), int(floor(y / CELL)))
-	var out := []
-	if not _seg_cells.has(ck):
-		return out
-	var p := Vector2(x, y)
-	var seen := {} # road * 2 + solid -> index in out: one deck per road and kind, from its nearest segment
-	for sid in _seg_cells[ck]:
-		var ri := _seg_road[sid]
-		if road_z[ri].is_empty():
-			continue
 		var i := _seg_i[sid]
 		var pts := road_pts[ri]
 		var a := pts[i]
 		var ab := pts[i + 1] - a
 		var l2 := ab.length_squared()
-		var tr := 0.0 if l2 < 1e-6 else (p - a).dot(ab) / l2
-		var t := clampf(tr, 0.0, 1.0)
-		var d := p.distance_to(a + ab * t)
-		# a raised road that is no bridge stands on an earth embankment sloping 1:EMBANKMENT down to the ground (as
-		# TownBuilder draws it): its side is a slope the car climbs, not a wall where `reach` ends
-		var reach_r := reach
-		# (a raised road over 4 m at both ends of the segment is drawn as a deck on piers, as a bridge is: TownBuilder)
-		var solid := road_bridge[ri] != 1 and minf(road_z[ri][i], road_z[ri][i + 1]) <= 4.0
-		if solid:
-			reach_r = maxf(reach, maxf(road_z[ri][i], road_z[ri][i + 1]) * EMBANKMENT)
-		var capped := (tr < 0.0 and i == 0) or (tr > 1.0 and i == pts.size() - 2)
-		if capped and solid and has_cone(ri, 0 if tr < 0.0 else 1):
-			# past a raised embankment's end its drawn cone (cone_height): a side slope, not a stub's flat run-on, out to
-			# its foot (the deck is level across, so on falling ground the foot lies further out)
-			capped = false
-			if d <= road_w[ri] * 0.5 + reach_r + CONE_REACH:
-				var dc := deck_across(deck_at(ri, i, t), p, a + ab * t)
-				reach_r = maxf(reach_r, (dc + level_extra(ri, p, a + ab * t, ab, dc)) * EMBANKMENT)
-		if d <= road_w[ri] * 0.5 + reach_r:
-			var dk := deck_across(deck_at(ri, i, t), p, a + ab * t)
-			var entry := [ri, dk + level_extra(ri, p, a + ab * t, ab, dk), d - road_w[ri] * 0.5, ab.normalized(), (p - (a + ab * t)), not solid, capped, i == 0 or i == pts.size() - 2]
-			# one entry per road and kind: an embankment's slope (or the cone round its end) and the deck on piers it
-			# runs on into are both there, or a car beside the abutment drops off the one into the void under the other
-			var key := ri * 2 + (1 if solid else 0)
-			if seen.has(key):
-				if d - road_w[ri] * 0.5 < float(out[seen[key]][2]):
-					out[seen[key]] = entry
-			else:
-				seen[key] = out.size()
-				out.append(entry)
+		var half := road_w[ri] * 0.5
+		_seg_a[sid] = a
+		_seg_ab[sid] = ab
+		_seg_l2[sid] = l2
+		_seg_hw[sid] = half
+		var hs := road_halves(ri)
+		_seg_h0[sid] = hs[i]
+		_seg_h1[sid] = hs[mini(i + 1, hs.size() - 1)]
+		var rz := road_z[ri]
+		if rz.is_empty():
+			_seg_z0[sid] = 0.0
+			_seg_z1[sid] = 0.0
+		else:
+			_seg_z0[sid] = rz[i]
+			_seg_z1[sid] = rz[mini(i + 1, rz.size() - 1)]
+		var no_lv := 0
+		if l2 < 1e-8 or (ri < road_pave.size() and road_pave[ri] == 1):
+			no_lv = 1
+		elif has_terrain:
+			var inv_l := 1.0 / sqrt(l2)
+			var anx := absf(ab.y * inv_l)
+			var any := absf(ab.x * inv_l)
+			var x0 := minf(a.x, a.x + ab.x) - half
+			var x1 := maxf(a.x, a.x + ab.x) + half
+			var y0 := minf(a.y, a.y + ab.y) - half
+			var y1 := maxf(a.y, a.y + ab.y) + half
+			var gx0 := clampi(int(floor((x0 - tx0) / tstep)), 0, tnx - 2)
+			var gx1 := clampi(int(floor((x1 - tx0) / tstep)), 0, tnx - 2)
+			var gy0 := clampi(int(floor((y0 - ty0) / tstep)), 0, tny - 2)
+			var gy1 := clampi(int(floor((y1 - ty0) / tstep)), 0, tny - 2)
+			var max_sx := 0.0
+			var max_sy := 0.0
+			for gy in range(gy0, gy1 + 1):
+				var row := gy * tnx
+				for gx in range(gx0, gx1 + 1):
+					var k := row + gx
+					var h00 := th[k]
+					var h10 := th[k + 1]
+					var h01 := th[k + tnx]
+					var h11 := th[k + tnx + 1]
+					max_sx = maxf(max_sx, maxf(absf(h10 - h00), absf(h11 - h01)))
+					max_sy = maxf(max_sy, maxf(absf(h01 - h00), absf(h11 - h10)))
+			if max_sx * anx + max_sy * any <= cross_cap:
+				no_lv = 1
+		_seg_no_level[sid] = no_lv
+	_segs_built = true
+
+func _mark_seg_pave_no_level() -> void:
+	if not _segs_built:
+		return
+	var r_pave_n := road_pave.size()
+	for sid in _seg_road.size():
+		var ri := _seg_road[sid]
+		if ri < r_pave_n and road_pave[ri] == 1:
+			_seg_no_level[sid] = 1
+
+## Every road deck under a map point (for the car's vertical contact: it may be on a bridge or under it):
+## [road, deck height over ground, distance beyond the edge (< 0 inside), direction, offset from the centreline, bridge
+## (or a deck drawn on piers), beyond the road's end, on its first or last segment].
+func decks_at(x: float, y: float, reach: float) -> Array:
+	if not _pads_built:
+		raised_pads_near(Vector2.ZERO)
+	var ck := (int(floor(x / CELL)) + 4096) * 8192 + (int(floor(y / CELL)) + 4096)
+	var has_deck := _deck_cells.has(ck)
+	var has_pad := _pad_cells.has(ck)
+	if not has_deck and not has_pad:
+		return []
+	var out := []
+	var p := Vector2(x, y)
+	var seen := {} # road * 2 + solid -> index in out: one deck per road and kind, from its nearest segment
+	if has_deck:
+		var use_flat := _segs_built
+		for sid in _deck_cells[ck]:
+			var ri := _seg_road[sid]
+			var i := _seg_i[sid]
+			var pts := road_pts[ri]
+			var a: Vector2 = _seg_a[sid] if use_flat else pts[i]
+			var ab: Vector2 = _seg_ab[sid] if use_flat else (pts[i + 1] - a)
+			var l2: float = _seg_l2[sid] if use_flat else ab.length_squared()
+			var tr := 0.0 if l2 < 1e-6 else (p - a).dot(ab) / l2
+			var t := clampf(tr, 0.0, 1.0)
+			var q := a + ab * t
+			var d := p.distance_to(q)
+			# a raised road that is no bridge stands on an earth embankment sloping 1:EMBANKMENT down to the ground (as
+			# TownBuilder draws it): its side is a slope the car climbs, not a wall where `reach` ends
+			var reach_r := reach
+			var zs := road_z[ri]
+			var rw_half := _seg_hw[sid] if use_flat else road_w[ri] * 0.5
+			# (a raised road over 4 m at both ends of the segment is drawn as a deck on piers, as a bridge is: TownBuilder)
+			var solid := road_bridge[ri] != 1 and minf(zs[i], zs[i + 1]) <= 4.0
+			if solid:
+				reach_r = maxf(reach, maxf(zs[i], zs[i + 1]) * EMBANKMENT)
+			var capped := (tr < 0.0 and i == 0) or (tr > 1.0 and i == pts.size() - 2)
+			if capped and solid and has_cone(ri, 0 if tr < 0.0 else 1):
+				# past a raised embankment's end its drawn cone (cone_height): a side slope, not a stub's flat run-on, out to
+				# its foot (the deck is level across, so on falling ground the foot lies further out)
+				capped = false
+				if d <= rw_half + reach_r + CONE_REACH:
+					var dc := deck_across(deck_at(ri, i, t), p, q)
+					reach_r = maxf(reach_r, (dc + level_extra(ri, p, q, ab, dc)) * EMBANKMENT)
+			if d <= rw_half + reach_r:
+				var dk := deck_across(deck_at(ri, i, t), p, q)
+				var entry := [ri, dk + level_extra(ri, p, q, ab, dk), d - rw_half, ab.normalized(), (p - q), not solid, capped, i == 0 or i == pts.size() - 2]
+				# one entry per road and kind: an embankment's slope (or the cone round its end) and the deck on piers it
+				# runs on into are both there, or a car beside the abutment drops off the one into the void under the other
+				var key := ri * 2 + (1 if solid else 0)
+				if seen.has(key):
+					if d - rw_half < float(out[seen[key]][2]):
+						out[seen[key]] = entry
+				else:
+					seen[key] = out.size()
+					out.append(entry)
 	# both kinds of one road stay only beside it: on its carriageway the nearest segment alone decides (a stale slope
 	# entry from the segment before a 4 m deck held the car 0.7 m under the S1's surface)
-	var by_road := {}
-	for e: Array in out:
-		by_road[int(e[0])] = by_road.get(int(e[0]), []) + [e]
-	for r_: int in by_road:
-		var es: Array = by_road[r_]
-		if es.size() == 2 and minf(float(es[0][2]), float(es[1][2])) <= 0.0:
-			out.erase(es[0] if float(es[0][2]) > float(es[1][2]) else es[1])
+	if out.size() > 1:
+		var ri_first := {}
+		var drop_idx := PackedInt32Array()
+		for idx in out.size():
+			var e: Array = out[idx]
+			var r_: int = int(e[0])
+			if ri_first.has(r_):
+				var idx0: int = int(ri_first[r_])
+				var d0: float = float(out[idx0][2])
+				var d1: float = float(e[2])
+				if minf(d0, d1) <= 0.0:
+					drop_idx.append(idx0 if d0 > d1 else idx)
+			else:
+				ri_first[r_] = idx
+		if not drop_idx.is_empty():
+			drop_idx.sort()
+			for k in range(drop_idx.size() - 1, -1, -1):
+				out.remove_at(drop_idx[k])
 	# a raised junction (a ramp meeting a bridge's end, two embankments) is a solid pad as wide as its widest road
 	# round its node: the inside of a sharp turn there is no notch down to the ground. Only off every carriageway (on
 	# one, that road's own deck decides)
@@ -1199,8 +1468,9 @@ func decks_at(x: float, y: float, reach: float) -> Array:
 	for e: Array in out:
 		if float(e[2]) <= 0.0 and not e[6]: # (a stub's run-on past its end is no carriageway: the pad is the node's top)
 			on_any = true
-	if not on_any:
-		for pad: Array in raised_pads_near(p):
+			break
+	if not on_any and has_pad:
+		for pad: Array in _pad_cells[ck]:
 			var c: Vector2 = pad[0]
 			var dd := p.distance_to(c) - float(pad[1])
 			if dd <= maxf(reach, float(pad[2]) * EMBANKMENT):
@@ -1208,18 +1478,30 @@ func decks_at(x: float, y: float, reach: float) -> Array:
 				var e := [ri, float(pad[2]), dd, Vector2.RIGHT, p - c, false, false, false]
 				var key := ri * 2 + 1
 				if seen.has(key):
-					var cur: Array = out[seen[key]]
-					if float(pad[2]) - maxf(dd, 0.0) / EMBANKMENT > float(cur[1]) - maxf(float(cur[2]), 0.0) / EMBANKMENT:
-						out[seen[key]] = e
+					var cur_idx: int = int(seen[key])
+					if cur_idx < out.size():
+						var cur: Array = out[cur_idx]
+						if float(pad[2]) - maxf(dd, 0.0) / EMBANKMENT > float(cur[1]) - maxf(float(cur[2]), 0.0) / EMBANKMENT:
+							out[cur_idx] = e
 				else:
 					seen[key] = out.size()
 					out.append(e)
 	# past the end of a road its last deck height only extends flat: where another road's body covers the spot
 	# (a junction), that one decides, so the car never follows a stub's frozen height
 	if out.size() > 1:
-		var solid := out.filter(func(e: Array) -> bool: return not e[6])
-		if not solid.is_empty():
-			return solid
+		var has_solid := false
+		var has_capped := false
+		for e: Array in out:
+			if e[6]:
+				has_capped = true
+			else:
+				has_solid = true
+		if has_solid and has_capped:
+			var solid_out := []
+			for e: Array in out:
+				if not e[6]:
+					solid_out.append(e)
+			return solid_out
 	return out
 
 ## Junction nodes standing raised (a road's deck over PAD_FROM there): [position, radius (the widest road's half
@@ -1408,9 +1690,56 @@ func nearest_road(p: Vector2, radius := 60.0, min_rank := 0) -> Dictionary:
 					best = {"road": ri, "i": i, "t": t, "pos": q, "dir": ab.normalized(), "dist": d}
 	return best
 
+## Builds a coarse PLAY_CELL grid over play_inset so interior/exterior checks run in O(1) without ray-casting.
+func _build_play_grid() -> void:
+	_play_grid = PackedByteArray()
+	_play_nx = 0
+	_play_ny = 0
+	if play_inset.size() < 3:
+		return
+	var bb := Rect2(play_inset[0], Vector2.ZERO)
+	for q in play_inset:
+		bb = bb.expand(q)
+	_play_x0 = floor(bb.position.x / PLAY_CELL) * PLAY_CELL
+	_play_y0 = floor(bb.position.y / PLAY_CELL) * PLAY_CELL
+	_play_nx = int(ceil((bb.end.x - _play_x0) / PLAY_CELL)) + 1
+	_play_ny = int(ceil((bb.end.y - _play_y0) / PLAY_CELL)) + 1
+	_play_grid.resize(_play_nx * _play_ny)
+	_play_grid.fill(0)
+	var m := play_inset.size()
+	for i in m:
+		var a := play_inset[i]
+		var b := play_inset[(i + 1) % m]
+		var cx0 := clampi(int(floor((minf(a.x, b.x) - 1.0 - _play_x0) / PLAY_CELL)), 0, _play_nx - 1)
+		var cx1 := clampi(int(floor((maxf(a.x, b.x) + 1.0 - _play_x0) / PLAY_CELL)), 0, _play_nx - 1)
+		var cy0 := clampi(int(floor((minf(a.y, b.y) - 1.0 - _play_y0) / PLAY_CELL)), 0, _play_ny - 1)
+		var cy1 := clampi(int(floor((maxf(a.y, b.y) + 1.0 - _play_y0) / PLAY_CELL)), 0, _play_ny - 1)
+		for cy in range(cy0, cy1 + 1):
+			var row := cy * _play_nx
+			for cx in range(cx0, cx1 + 1):
+				_play_grid[row + cx] = 2
+	for cy in _play_ny:
+		var row := cy * _play_nx
+		var py := _play_y0 + (cy + 0.5) * PLAY_CELL
+		for cx in _play_nx:
+			if _play_grid[row + cx] == 0 and inside(Vector2(_play_x0 + (cx + 0.5) * PLAY_CELL, py), play_inset):
+				_play_grid[row + cx] = 1
+
 ## True inside the playable area (the whole rectangle if the map has no outline).
 func in_play(p: Vector2) -> bool:
-	return play_inset.size() < 3 or inside(p, play_inset)
+	if play_inset.size() < 3:
+		return true
+	if _play_nx > 0:
+		var cx := int(floor((p.x - _play_x0) / PLAY_CELL))
+		var cy := int(floor((p.y - _play_y0) / PLAY_CELL))
+		if cx < 0 or cx >= _play_nx or cy < 0 or cy >= _play_ny:
+			return false
+		var v := _play_grid[cy * _play_nx + cx]
+		if v == 1:
+			return true
+		if v == 0:
+			return false
+	return inside(p, play_inset)
 
 ## How far to move p to bring it back inside the playable area (zero when it is inside).
 func edge_push(p: Vector2) -> Vector2:
@@ -1600,9 +1929,20 @@ func _load_water_rings() -> void:
 		for p in ring:
 			r = r.expand(p)
 			lo = minf(lo, ground(p.x, p.y))
+		var k := water_rings.size()
 		water_rings.append(ring)
 		water_rects.append(r)
 		water_level.append(lo - WATER_DROP) # the lowest the surface lies (it follows the ground: water_surface())
+		var wcx0 := int(floor(r.position.x / WCELL))
+		var wcx1 := int(floor(r.end.x / WCELL))
+		var wcy0 := int(floor(r.position.y / WCELL))
+		var wcy1 := int(floor(r.end.y / WCELL))
+		for wcx in range(wcx0, wcx1 + 1):
+			for wcy in range(wcy0, wcy1 + 1):
+				var wck := (wcx + 4096) * 8192 + (wcy + 4096)
+				if not _water_cells.has(wck):
+					_water_cells[wck] = PackedInt32Array()
+				_water_cells[wck].append(k)
 
 ## The water rings, then the bed under them.
 func _load_water() -> void:
@@ -2073,21 +2413,44 @@ func add_wall(a: Vector2, b: Vector2, half_thickness: float) -> void:
 ## Wall segments in the cells overlapping a circle around p. A wall can occur in several cells.
 func walls_near(p: Vector2, r: float) -> Array[PackedFloat32Array]:
 	var out: Array[PackedFloat32Array] = []
-	var seen := {}
-	for cx in range(int(floor((p.x - r) / BCELL)), int(floor((p.x + r) / BCELL)) + 1):
-		for cy in range(int(floor((p.y - r) / BCELL)), int(floor((p.y + r) / BCELL)) + 1):
-			var ck := _cell_key(cx, cy)
+	var px := p.x
+	var py := p.y
+	var cx0 := int(floor((px - r) / BCELL))
+	var cx1 := int(floor((px + r) / BCELL))
+	var cy0 := int(floor((py - r) / BCELL))
+	var cy1 := int(floor((py + r) / BCELL))
+	for cx in range(cx0, cx1 + 1):
+		for cy in range(cy0, cy1 + 1):
+			var ck := (cx + 4096) * 8192 + (cy + 4096)
 			if not _wall_cells.has(ck):
 				continue
 			var walls: PackedFloat32Array = _wall_cells[ck]
-			for k in range(0, walls.size(), 5):
-				var key := Vector4i(roundi(walls[k] * 10.0), roundi(walls[k + 1] * 10.0), roundi(walls[k + 2] * 10.0), roundi(walls[k + 3] * 10.0))
-				if seen.has(key):
+			var sz := walls.size()
+			var k := 0
+			while k < sz:
+				var ax := walls[k]
+				var ay := walls[k + 1]
+				var bx := walls[k + 2]
+				var by := walls[k + 3]
+				var ht := walls[k + 4]
+				k += 5
+				var lim := r + ht
+				var abx := bx - ax
+				var aby := by - ay
+				var l2 := abx * abx + aby * aby
+				var t := 0.0 if l2 < 1e-12 else clampf(((px - ax) * abx + (py - ay) * aby) / l2, 0.0, 1.0)
+				var dx := px - (ax + abx * t)
+				var dy := py - (ay + aby * t)
+				if dx * dx + dy * dy >= lim * lim:
 					continue
-				seen[key] = true
-				var wall := PackedFloat32Array([walls[k], walls[k + 1], walls[k + 2], walls[k + 3], walls[k + 4]])
-				if Geometry2D.get_closest_point_to_segment(p, Vector2(wall[0], wall[1]), Vector2(wall[2], wall[3])).distance_to(p) < r + wall[4]:
-					out.append(wall)
+				var dup := false
+				for existing in out:
+					if roundi(existing[0] * 10.0) == roundi(ax * 10.0) and roundi(existing[1] * 10.0) == roundi(ay * 10.0) \
+							and roundi(existing[2] * 10.0) == roundi(bx * 10.0) and roundi(existing[3] * 10.0) == roundi(by * 10.0):
+						dup = true
+						break
+				if not dup:
+					out.append(PackedFloat32Array([ax, ay, bx, by, ht]))
 	return out
 
 ## Building ids whose box overlaps the circle.
@@ -2097,25 +2460,42 @@ func walls_near(p: Vector2, r: float) -> Array[PackedFloat32Array]:
 func building_faces(bi: int) -> PackedFloat32Array:
 	if bld_faces.has(bi):
 		return bld_faces[bi]
-	var out := PackedFloat32Array()
+	if _bld_faces_cache.has(bi):
+		return _bld_faces_cache[bi]
 	var ring := bld_rings[bi]
 	var m := ring.size()
 	if m < 3:
-		return out
+		var empty := PackedFloat32Array()
+		_bld_faces_cache[bi] = empty
+		return empty
 	var area := 0.0
 	for k in m:
 		area += ring[k].cross(ring[(k + 1) % m])
+	var out := PackedFloat32Array()
+	out.resize(m * 6)
+	var pos_area := area > 0.0
 	for k in m:
 		var a := ring[k]
 		var b := ring[(k + 1) % m]
 		var t := (b - a).normalized()
-		var n := Vector2(t.y, -t.x) if area > 0.0 else Vector2(-t.y, t.x)
-		out.append_array(PackedFloat32Array([a.x, a.y, b.x, b.y, n.x, n.y]))
+		var o := k * 6
+		out[o] = a.x
+		out[o + 1] = a.y
+		out[o + 2] = b.x
+		out[o + 3] = b.y
+		if pos_area:
+			out[o + 4] = t.y
+			out[o + 5] = -t.x
+		else:
+			out[o + 4] = -t.y
+			out[o + 5] = t.x
+	_bld_faces_cache[bi] = out
 	return out
 
 ## Replaces building bi's collision with the walls TownBuilder drew for it (see building_faces), and indexes it where they
 ## reach beyond its footprint.
 func set_building_faces(bi: int, faces: PackedFloat32Array) -> void:
+	_bld_faces_cache.erase(bi)
 	bld_faces[bi] = faces
 	if faces.is_empty():
 		return
@@ -2166,6 +2546,14 @@ func inside_building(p: Vector2) -> bool:
 
 ## The water surface height if p is in a pond, lake or river area, else NAN.
 func water_at(p: Vector2) -> float:
+	if not _water_cells.is_empty():
+		var ck := (int(floor(p.x / WCELL)) + 4096) * 8192 + (int(floor(p.y / WCELL)) + 4096)
+		if not _water_cells.has(ck):
+			return NAN
+		for k: int in _water_cells[ck]:
+			if water_rects[k].has_point(p) and inside(p, water_rings[k]):
+				return water_surface(p.x, p.y)
+		return NAN
 	for k in water_rings.size():
 		if water_rects[k].has_point(p) and inside(p, water_rings[k]):
 			return water_surface(p.x, p.y)
@@ -2563,32 +2951,57 @@ func has_pier(ri: int, i: int) -> bool:
 	return _pier_keys.has(ri * 100000 + i)
 
 func _add_parapet(a: Vector2, b: Vector2, deck_y: float) -> void:
+	var pi := _parapets_data.size() / 6
+	_parapets_data.append(a.x)
+	_parapets_data.append(a.y)
+	_parapets_data.append(b.x)
+	_parapets_data.append(b.y)
+	_parapets_data.append(0.2)
+	_parapets_data.append(deck_y)
 	var lo := a.min(b) - Vector2.ONE * 0.3
 	var hi := a.max(b) + Vector2.ONE * 0.3
 	for cx in range(int(floor(lo.x / BCELL)), int(floor(hi.x / BCELL)) + 1):
 		for cy in range(int(floor(lo.y / BCELL)), int(floor(hi.y / BCELL)) + 1):
-			var ck := _cell_key(cx, cy)
+			var ck := (cx + 4096) * 8192 + (cy + 4096)
 			if not _parapet_cells.has(ck):
-				_parapet_cells[ck] = PackedFloat32Array()
-			_parapet_cells[ck].append_array(PackedFloat32Array([a.x, a.y, b.x, b.y, 0.2, deck_y]))
+				_parapet_cells[ck] = PackedInt32Array()
+			_parapet_cells[ck].append(pi)
 
 ## Parapet segments near p: [ax, ay, bx, by, half thickness, deck height (sea level)] each.
 func parapets_near(p: Vector2, r: float) -> Array[PackedFloat32Array]:
 	var out: Array[PackedFloat32Array] = []
-	var seen := {}
-	for cx in range(int(floor((p.x - r) / BCELL)), int(floor((p.x + r) / BCELL)) + 1):
-		for cy in range(int(floor((p.y - r) / BCELL)), int(floor((p.y + r) / BCELL)) + 1):
-			var ck := _cell_key(cx, cy)
+	var seen_idx := PackedInt32Array()
+	var px := p.x
+	var py := p.y
+	var cx0 := int(floor((px - r) / BCELL))
+	var cx1 := int(floor((px + r) / BCELL))
+	var cy0 := int(floor((py - r) / BCELL))
+	var cy1 := int(floor((py + r) / BCELL))
+	for cx in range(cx0, cx1 + 1):
+		for cy in range(cy0, cy1 + 1):
+			var ck := (cx + 4096) * 8192 + (cy + 4096)
 			if not _parapet_cells.has(ck):
 				continue
-			var w: PackedFloat32Array = _parapet_cells[ck]
-			for k in range(0, w.size(), 6):
-				var key := "%0.2f,%0.2f,%0.2f,%0.2f" % [w[k], w[k + 1], w[k + 2], w[k + 3]]
-				if seen.has(key):
+			for pi: int in _parapet_cells[ck]:
+				var o := pi * 6
+				var ax := _parapets_data[o]
+				var ay := _parapets_data[o + 1]
+				var bx := _parapets_data[o + 2]
+				var by := _parapets_data[o + 3]
+				var ht := _parapets_data[o + 4]
+				var lim := r + ht
+				var abx := bx - ax
+				var aby := by - ay
+				var l2 := abx * abx + aby * aby
+				var t := 0.0 if l2 < 1e-12 else clampf(((px - ax) * abx + (py - ay) * aby) / l2, 0.0, 1.0)
+				var dx := px - (ax + abx * t)
+				var dy := py - (ay + aby * t)
+				if dx * dx + dy * dy >= lim * lim:
 					continue
-				seen[key] = true
-				if Geometry2D.get_closest_point_to_segment(p, Vector2(w[k], w[k + 1]), Vector2(w[k + 2], w[k + 3])).distance_to(p) < r + w[k + 4]:
-					out.append(w.slice(k, k + 6))
+				if seen_idx.has(pi):
+					continue
+				seen_idx.append(pi)
+				out.append(PackedFloat32Array([ax, ay, bx, by, ht, _parapets_data[o + 5]]))
 	return out
 
 ## Bridge piers near p: Vector4(x, y, radius, top height above sea level).

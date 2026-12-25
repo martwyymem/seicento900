@@ -112,10 +112,47 @@ func flat_tri(p0: Vector3, p1: Vector3, p2: Vector3, n: Vector3, uv0: Vector2, u
 
 const _NO_UV := [Vector2.ZERO, Vector2.ZERO, Vector2.ZERO, Vector2.ZERO]
 
-## A flat quad p0-p1-p2-p3 (in order round it) facing n.
+## A flat quad p0-p1-p2-p3 (in order round it) facing n, emitted as 4 indexed vertices and 6 indices.
 func flat_quad(p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, n: Vector3, c: Color, uv: Array = _NO_UV, u2 := Vector2.ZERO) -> void:
-	flat_tri(p0, p1, p2, n, uv[0], uv[1], uv[2], c, u2)
-	flat_tri(p0, p2, p3, n, uv[0], uv[2], uv[3], c, u2)
+	var base := verts.size()
+	verts.append(p0)
+	verts.append(p1)
+	verts.append(p2)
+	verts.append(p3)
+	normals.append(n)
+	normals.append(n)
+	normals.append(n)
+	normals.append(n)
+	uvs.append(uv[0])
+	uvs.append(uv[1])
+	uvs.append(uv[2])
+	uvs.append(uv[3])
+	if use_uv2:
+		uv2s.append(u2)
+		uv2s.append(u2)
+		uv2s.append(u2)
+		uv2s.append(u2)
+	if use_color:
+		colors.append(c)
+		colors.append(c)
+		colors.append(c)
+		colors.append(c)
+	if (p1 - p0).cross(p2 - p0).dot(n) > 0.0:
+		indices.append(base)
+		indices.append(base + 2)
+		indices.append(base + 1)
+	else:
+		indices.append(base)
+		indices.append(base + 1)
+		indices.append(base + 2)
+	if (p2 - p0).cross(p3 - p0).dot(n) > 0.0:
+		indices.append(base)
+		indices.append(base + 3)
+		indices.append(base + 2)
+	else:
+		indices.append(base)
+		indices.append(base + 2)
+		indices.append(base + 3)
 
 ## A box between two points on the ground plane, h tall from y0, w wide (for posts, rails, kerbs).
 func beam(a: Vector3, b: Vector3, w: float, h: float, c: Color) -> void:

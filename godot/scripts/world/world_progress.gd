@@ -29,7 +29,12 @@ static func load_progress() -> WorldProgress:
 	var path := SaveData.read_path(SAVE_FILE)
 	if not FileAccess.file_exists(path):
 		return WorldProgress.new()
-	return from_dict(SaveData.read_json(path))
+	var parsed = SaveData.read_json(path)
+	if not (parsed is Dictionary):
+		if path == SaveData.path(SAVE_FILE):
+			SaveData.quarantine(path)
+		return WorldProgress.new()
+	return from_dict(parsed)
 
 ## A save's JSON as a WorldProgress; a key an older save lacks keeps its default.
 static func from_dict(data: Variant) -> WorldProgress:
@@ -48,11 +53,12 @@ static func from_dict(data: Variant) -> WorldProgress:
 		w.landmarks[str(n)] = true
 	var t = data.get("traps", {})
 	if t is Dictionary:
-		w.traps = t
-	w.fans = SaveData.to_int(data.get("fans", 0))
-	w.best_chain = SaveData.to_int(data.get("best_chain", 0))
-	w.odometer = SaveData.to_float(data.get("odometer", 0.0))
-	w.car_class = SaveData.to_int(data.get("car_class", 0))
+		for k in (t as Dictionary):
+			w.traps[str(k)] = maxf(SaveData.to_float(t[k]), 0.0)
+	w.fans = maxi(SaveData.to_int(data.get("fans", 0)), 0)
+	w.best_chain = maxi(SaveData.to_int(data.get("best_chain", 0)), 0)
+	w.odometer = maxf(SaveData.to_float(data.get("odometer", 0.0)), 0.0)
+	w.car_class = clampi(SaveData.to_int(data.get("car_class", 0)), 0, maxi(CarCatalog.KEYS.size() - 1, 0))
 	for id in _list(data, "mods"):
 		w.mods[str(id)] = true
 	for k in _list(data, "tips"):
@@ -60,8 +66,18 @@ static func from_dict(data: Variant) -> WorldProgress:
 	for id in _list(data, "map_hidden"):
 		w.map_hidden.append(str(id))
 	var lv = data.get("live", {})
-	if lv is Dictionary:
-		w.live = lv
+	if lv is Dictionary and not (lv as Dictionary).is_empty():
+		var src: Dictionary = lv
+		for k: String in ["tries", "done", "bronze", "silver", "gold"]:
+			if src.has(k):
+				w.live[k] = maxi(SaveData.to_int(src[k]), 0)
+		for sub: String in ["fails", "kinds"]:
+			var d = src.get(sub, null)
+			if d is Dictionary:
+				var clean := {}
+				for k in (d as Dictionary):
+					clean[str(k)] = maxi(SaveData.to_int(d[k]), 0)
+				w.live[sub] = clean
 	w.weather_seed = SaveData.to_int(data.get("weather_seed", 0))
 	w.weather_day = maxi(SaveData.to_int(data.get("weather_day", 0)), 0)
 	w.weather_dynamic = SaveData.to_bool(data.get("weather_dynamic", true), true)
@@ -122,17 +138,17 @@ static func reset_campaign() -> void:
 ## A finished live event (LiveEvents): tier 0 is a try that missed its target. Misses in a row per kind are kept
 ## in "fails" (the next field of that kind is eased, as a campaign mission's is); a clear forgets them.
 func record_live(kind: String, tier: int) -> void:
-	live["tries"] = int(live.get("tries", 0)) + 1
+	live["tries"] = maxi(SaveData.to_int(live.get("tries", 0)), 0) + 1
 	var fails: Dictionary = live.get("fails", {}) if live.get("fails", {}) is Dictionary else {}
 	if tier <= 0:
-		fails[kind] = int(fails.get(kind, 0)) + 1
+		fails[kind] = maxi(SaveData.to_int(fails.get(kind, 0)), 0) + 1
 		live["fails"] = fails
 		return
 	fails.erase(kind)
 	live["fails"] = fails
-	live["done"] = int(live.get("done", 0)) + 1
+	live["done"] = maxi(SaveData.to_int(live.get("done", 0)), 0) + 1
 	var medal: String = ["", "bronze", "silver", "gold"][clampi(tier, 1, 3)]
-	live[medal] = int(live.get(medal, 0)) + 1
+	live[medal] = maxi(SaveData.to_int(live.get(medal, 0)), 0) + 1
 	var kinds: Dictionary = live.get("kinds", {}) if live.get("kinds", {}) is Dictionary else {}
-	kinds[kind] = int(kinds.get(kind, 0)) + 1
+	kinds[kind] = maxi(SaveData.to_int(kinds.get(kind, 0)), 0) + 1
 	live["kinds"] = kinds

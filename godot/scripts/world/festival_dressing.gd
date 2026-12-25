@@ -7,6 +7,7 @@ extends Node3D
 
 const SPECTATOR_SHADER := preload("res://shaders/spectator.gdshader")
 const LIGHTS_SHADER := preload("res://shaders/festival_lights.gdshader")
+const FIREWORKS_SHADER := preload("res://shaders/fireworks.gdshader")
 const WORLD_ASSETS := preload("res://scripts/ui/world_assets.gd")
 const ROADSIDE_MODELS := "res://models/roadside.glb"
 
@@ -71,11 +72,15 @@ var _live_root: Node3D
 var _hub_lights: Array[OmniLight3D] = []
 var _lamps_shown := -1.0 ## last lamps_on pushed to _hub_lights
 
-## Fireworks state (single MultiMesh, 3 bursts x 56 sparks = 168 instances)
+## Fireworks state (single MultiMesh, 3 bursts x 56 sparks = 168 instances; kinematics on GPU)
 const FW_BURSTS := 3
 const FW_SPARKS := 56
 var _fw_mmi: MultiMeshInstance3D
+var _fw_mat: ShaderMaterial
 var _fw_slots: Array = []
+var _fw_origins := PackedVector4Array()
+var _fw_colors := PackedVector4Array()
+var _fw_kin := PackedVector4Array()
 var _fw_rng := RandomNumberGenerator.new()
 
 ## Audio state
@@ -1597,21 +1602,33 @@ func _build_fireworks() -> void:
 	_fw_rng.seed = 20261122
 	var spark := BoxMesh.new()
 	spark.size = Vector3(0.46, 0.46, 0.46)
-	var mat := StandardMaterial3D.new()
-	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	mat.vertex_color_use_as_albedo = true
-	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
-	mat.disable_fog = true
+	_fw_mat = ShaderMaterial.new()
+	_fw_mat.shader = FIREWORKS_SHADER
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
-	mm.use_colors = true
+	mm.use_colors = false
+	mm.use_custom_data = true
 	mm.mesh = spark
 	mm.instance_count = FW_BURSTS * FW_SPARKS
+	var idx := 0
+	for b in FW_BURSTS:
+		for _k in FW_SPARKS:
+			var u := _fw_rng.randf_range(-1.0, 1.0)
+			var phi := _fw_rng.randf_range(0.0, TAU)
+			var r := sqrt(maxf(0.0, 1.0 - u * u))
+			var spd := _fw_rng.randf_range(12.0, 22.0)
+			mm.set_instance_transform(idx, Transform3D.IDENTITY)
+			mm.set_instance_custom_data(idx, Color(r * cos(phi) * spd, u * spd, r * sin(phi) * spd, float(b)))
+			idx += 1
+	_fw_origins.resize(FW_BURSTS)
+	_fw_colors.resize(FW_BURSTS)
+	_fw_kin.resize(FW_BURSTS)
 	_fw_mmi = MultiMeshInstance3D.new()
 	_fw_mmi.name = "HubFireworks"
+	_fw_mmi.position = festival_pos
+	_fw_mmi.custom_aabb = AABB(Vector3(-80.0, -10.0, -80.0), Vector3(160.0, 120.0, 160.0))
 	_fw_mmi.multimesh = mm
-	_fw_mmi.material_override = mat
+	_fw_mmi.material_override = _fw_mat
 	_fw_mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_fw_mmi.visibility_range_end = FIREWORK_RANGE
 	_fw_mmi.visible = false
@@ -1621,36 +1638,26 @@ func _build_fireworks() -> void:
 
 
 func _new_burst(start_age := 0.0) -> Dictionary:
-	var dirs := PackedVector3Array()
-	dirs.resize(FW_SPARKS)
-	for k in FW_SPARKS:
-		var u := _fw_rng.randf_range(-1.0, 1.0)
-		var phi := _fw_rng.randf_range(0.0, TAU)
-		var r := sqrt(maxf(0.0, 1.0 - u * u))
-		var spd := _fw_rng.randf_range(12.0, 22.0)
-		dirs[k] = Vector3(r * cos(phi), u, r * sin(phi)) * spd
 	var ox := _fw_rng.randf_range(-28.0, 28.0)
 	var oz := _fw_rng.randf_range(-12.0, 32.0)
 	var oy := _fw_rng.randf_range(26.0, 46.0)
 	return {
-		"origin": festival_pos + Vector3(ox, oy, oz),
+		"offset": Vector3(ox, oy, oz),
+		"yaw": _fw_rng.randf_range(0.0, TAU),
 		"color": FIREWORK_COLORS[_fw_rng.randi() % FIREWORK_COLORS.size()],
 		"age": start_age,
 		"life": _fw_rng.randf_range(2.2, 3.0),
-		"dirs": dirs,
 	}
 
 
 func _update_fireworks(delta: float, car_pos: Vector3, night: float) -> void:
-	if _fw_mmi == null:
+	if _fw_mmi == null or _fw_mat == null:
 		return
 	var show_fw := night > 0.35 and car_pos.distance_squared_to(festival_pos) < FIREWORK_RANGE * FIREWORK_RANGE
 	_fw_mmi.visible = show_fw
 	if not show_fw:
 		return
-	var mm := _fw_mmi.multimesh
 	var night_k := clampf((night - 0.35) * 2.5, 0.0, 1.0)
-	var idx := 0
 	for b in FW_BURSTS:
 		var sl: Dictionary = _fw_slots[b]
 		sl.age = float(sl.age) + delta
@@ -1661,21 +1668,16 @@ func _update_fireworks(delta: float, car_pos: Vector3, night: float) -> void:
 		var frac := clampf(t / float(sl.life), 0.0, 1.0)
 		var fade := pow(1.0 - frac, 1.35) * night_k
 		var col: Color = sl.color
-		var c_draw := Color(col.r * 3.2 * fade, col.g * 3.2 * fade, col.b * 3.2 * fade, fade)
-		var origin: Vector3 = sl.origin
-		var dirs: PackedVector3Array = sl.dirs
-		var drag_t := (1.0 - exp(-t * 1.15)) / 1.15
-		var grav := Vector3(0.0, -4.6 * t * t, 0.0)
+		var off: Vector3 = sl.offset
+		var exp_t := exp(-t * 1.15)
+		var drag_t := (1.0 - exp_t) / 1.15
 		var scale_s := lerpf(1.45, 0.35, frac)
-		for k in FW_SPARKS:
-			var vel := dirs[k]
-			var pos := origin + vel * drag_t + grav
-			var cur_v := vel * exp(-t * 1.15) + Vector3(0.0, -9.2 * t, 0.0)
-			var stretch := clampf(cur_v.length() * 0.12, 1.0, 4.0)
-			var basis := Basis.from_scale(Vector3(scale_s, scale_s * stretch, scale_s))
-			mm.set_instance_transform(idx, Transform3D(basis, pos))
-			mm.set_instance_color(idx, c_draw)
-			idx += 1
+		_fw_origins[b] = Vector4(off.x, off.y, off.z, float(sl.yaw))
+		_fw_colors[b] = Vector4(col.r * 3.2 * fade, col.g * 3.2 * fade, col.b * 3.2 * fade, fade)
+		_fw_kin[b] = Vector4(drag_t, exp_t, t, scale_s)
+	_fw_mat.set_shader_parameter("burst_origin", _fw_origins)
+	_fw_mat.set_shader_parameter("burst_color", _fw_colors)
+	_fw_mat.set_shader_parameter("burst_kin", _fw_kin)
 
 
 # ================================================================================================ 8. per-frame update

@@ -11,6 +11,7 @@ const SUITES := [
 	"res://tests/test_track.gd",
 	"res://tests/test_strategy.gd",
 	"res://tests/test_dynamics.gd",
+	"res://tests/test_yellow_flags.gd",
 	"res://tests/test_handbrake.gd",
 	"res://tests/test_damage_policy.gd",
 	# Security & save safety

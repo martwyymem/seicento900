@@ -183,18 +183,27 @@ func _mesh_data(root: Node3D, errors: Array[String]) -> void:
 		var vs: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
 		var uv: PackedVector2Array = arr[Mesh.ARRAY_TEX_UV]
 		var uv2: PackedVector2Array = arr[Mesh.ARRAY_TEX_UV2]
-		for i in range(0, vs.size() - 2, 3):
-			var code := uv2[i].y
+		var ix: PackedInt32Array = arr[Mesh.ARRAY_INDEX] if arr[Mesh.ARRAY_INDEX] != null else PackedInt32Array()
+		var n_tri := ix.size() if not ix.is_empty() else vs.size()
+		for t in range(0, n_tri - 2, 3):
+			var i0 := ix[t] if not ix.is_empty() else t
+			var i1 := ix[t + 1] if not ix.is_empty() else t + 1
+			var i2 := ix[t + 2] if not ix.is_empty() else t + 2
+			var code := uv2[i0].y
 			var len_dm := floorf(code / 20.0 + 0.001)
 			var face := floorf((code - len_dm * 20.0) / 10.0 + 0.01)
 			if face < 0.5 and len_dm > 0.0:
 				walls += 1
-				for k in 3:
-					if uv[i + k].x < -0.01 or uv[i + k].x > len_dm * 0.1 + 0.05:
-						bad_u += 1
+				var lim := len_dm * 0.1 + 0.05
+				if uv[i0].x < -0.01 or uv[i0].x > lim:
+					bad_u += 1
+				if uv[i1].x < -0.01 or uv[i1].x > lim:
+					bad_u += 1
+				if uv[i2].x < -0.01 or uv[i2].x > lim:
+					bad_u += 1
 			elif face > 0.5:
-				var e1 := vs[i + 1] - vs[i]
-				var e2 := vs[i + 2] - vs[i]
+				var e1 := vs[i1] - vs[i0]
+				var e2 := vs[i2] - vs[i0]
 				var nrm := e1.cross(e2)
 				if nrm.length() < 1e-3:
 					continue
@@ -204,8 +213,8 @@ func _mesh_data(root: Node3D, errors: Array[String]) -> void:
 				if nrm.y > 0.95 or nrm.y < 0.2:
 					continue
 				# gradient of u and v over the triangle, in world space
-				var du1 := uv[i + 1] - uv[i]
-				var du2 := uv[i + 2] - uv[i]
+				var du1 := uv[i1] - uv[i0]
+				var du2 := uv[i2] - uv[i0]
 				var m := Basis(e1, e2, nrm)
 				if absf(m.determinant()) < 1e-4:
 					continue

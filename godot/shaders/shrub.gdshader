@@ -17,29 +17,32 @@ uniform float translucency = 0.4;
 varying vec3 v_tint;
 varying vec3 v_local;
 varying vec3 v_world;
-varying float v_fade;
-varying vec3 v_round;
+varying vec3 v_round_view;
 
 void vertex() {
 	v_tint = INSTANCE_CUSTOM.rgb;
 	v_local = VERTEX;
 	vec3 origin = MODEL_MATRIX[3].xyz;
 	float d = distance(origin.xz, (INV_VIEW_MATRIX[3].xyz).xz);
-	v_fade = clamp((fade_far - d) / max(fade_far - fade_near, 0.01), 0.0, 1.0);
-	// a gentle sway of the top
-	float phase = dot(origin.xz, vec2(0.21, 0.13));
-	VERTEX.x += sin(TIME * 1.3 + phase) * 0.03 * max(VERTEX.y, 0.0);
-	v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-	// the crown's own roundness: out from a point low in the middle of the clump, not the facet's flat normal
-	v_round = normalize((MODEL_MATRIX * vec4(VERTEX - vec3(0.0, 0.35, 0.0), 0.0)).xyz);
+	float v_fade = clamp((fade_far - d) / max(fade_far - fade_near, 0.01), 0.0, 1.0);
+	if (v_fade <= 0.001) {
+		VERTEX = vec3(0.0);
+		v_world = origin;
+		v_round_view = vec3(0.0, 1.0, 0.0);
+	} else {
+		// a gentle sway of the top
+		float phase = dot(origin.xz, vec2(0.21, 0.13));
+		VERTEX.x += sin(TIME * 1.3 + phase) * 0.03 * max(VERTEX.y, 0.0);
+		// the crown's own roundness in view space: out from a point low in the middle of the clump, not the facet's flat normal
+		vec3 round_world = normalize((MODEL_MATRIX * vec4(VERTEX - vec3(0.0, 0.35, 0.0), 0.0)).xyz);
+		v_round_view = (VIEW_MATRIX * vec4(round_world, 0.0)).xyz;
+		// smooth shrink/sink at the far edge instead of fragment dither-discard so Early-Z works on every bush
+		VERTEX *= v_fade;
+		v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	}
 }
 
 void fragment() {
-	// dithered fade-in, per pixel against a fixed screen pattern
-	float ign = fract(52.9829189 * fract(dot(FRAGCOORD.xy, vec2(0.06711056, 0.00583715)))); // interleaved gradient noise
-	if (v_fade < 0.999 && ign >= v_fade) {
-		discard;
-	}
 	float leaf = texture(grain, v_world.xz * 2.3 + v_world.y * 1.7).r;
 	float clump = texture(grain, v_world.xz * 0.6 + v_world.y * 0.8 + 0.3).r;
 	float h = clamp(v_local.y / 1.3, 0.0, 1.0);
@@ -49,7 +52,7 @@ void fragment() {
 	ALBEDO = col;
 	ROUGHNESS = 0.9;
 	SPECULAR = 0.25;
-	vec3 n = normalize(mix(NORMAL, (VIEW_MATRIX * vec4(v_round, 0.0)).xyz, 0.7));
+	vec3 n = normalize(mix(NORMAL, v_round_view, 0.7));
 	NORMAL = n;
 	BACKLIGHT = col * translucency;
 	AO = mix(0.45, 1.0, h);

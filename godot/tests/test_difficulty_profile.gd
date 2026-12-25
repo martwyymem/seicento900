@@ -167,6 +167,19 @@ func _aids() -> void:
 	check("a changed aid is Custom", DifficultyProfile.preset_index(custom) == 3 and DifficultyProfile.tier_index(custom) == 3)
 	check("Beginner is the old Full assists", DifficultyProfile.tier_index(DifficultyProfile.with_preset(custom, "beginner")) == 0)
 	check("Pro is the old Off", DifficultyProfile.tier_index(DifficultyProfile.with_preset(custom, "pro")) == 2)
+	# shared UI control helpers (used by both Game and EventSetupPanel)
+	var ap := DifficultyProfile.apply_control(DifficultyProfile.defaults(), "step", 5)
+	check("apply_control step clamps & sets", int(ap.step) == 5 and DifficultyProfile.control_index(ap, "step") == 5)
+	check("apply_control Custom preset returns empty", DifficultyProfile.apply_control(ap, "preset", 3).is_empty())
+	var ap_pro := DifficultyProfile.apply_control(ap, "preset", 2)
+	check("apply_control Pro preset sets manual & off", ap_pro.shifting == "manual" and ap_pro.line == "off"
+		and DifficultyProfile.control_index(ap_pro, "shifting") == 1 and DifficultyProfile.control_index(ap_pro, "line") == 2)
+	var ap_dmg := DifficultyProfile.apply_control(ap_pro, "damage", 3)
+	check("apply_control damage & bool switches", ap_dmg.damage == "full" and DifficultyProfile.control_index(ap_dmg, "damage") == 3
+		and not bool(DifficultyProfile.apply_control(ap_dmg, "recover", 0).recover)
+		and DifficultyProfile.control_index(DifficultyProfile.apply_control(ap_dmg, "recover", 0), "recover") == 0)
+	check("fan_badge formats multiplier + uppercase text", DifficultyProfile.fan_badge(ap_dmg).begins_with("×")
+		and DifficultyProfile.fan_badge(ap_dmg).contains("FANS"))
 
 ## A race of a few laps' running with fuel use and tyre wear off: not a litre burnt, not a percent worn.
 func _fuel_and_wear() -> void:

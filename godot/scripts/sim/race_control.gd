@@ -45,7 +45,12 @@ const PILEUP_SC_CARS := 3 ## ... and cars lying across the track that bring out 
 const PILEUP_SC_AFTER := 4.0 ## s that many must stay there before the safety car comes out
 const PILEUP_HOLD := 15.0 ## s the whole-circuit yellow stays out after the last car was in trouble
 const YELLOW_BEHIND := 2 ## sectors upstream of a double yellow that carry a yellow, so drivers see it coming
-const GIVE_BACK := 12.0 ## s to hand back a place taken under yellow / safety car before a penalty
+const YELLOW_LOOK := 120.0 ## m ahead of a car that a yellow sector forbids overtaking (matches HUD warning)
+const YELLOW_REACT := 2.0 ## s grace when a yellow/SC suddenly appears on top of a driver mid-pass
+const COMMIT_GRACE := 3.5 ## s to finish an overtake that was already overlapping under green
+const GIVE_BACK := 15.0 ## s to hand back a place taken under yellow / safety car before a penalty
+const GIVE_BACK_EXTRA_MAX := 10.0 ## max extra s paused while the player is visibly slowing to let the car past
+const GIVE_BACK_RECOVER := 2.0 ## s after giving a place back that following bots hold so they don't jump the player
 
 var _race_id := 0
 var race: Race: # weak via instance ID so RaceControl <-> Race never forms a reference cycle
@@ -63,12 +68,20 @@ var sc_from_pit := false
 var n_sec := 0
 var sec_len := 0.0
 var yellow := PackedInt32Array() ## per marshal sector: 0 clear, 1 yellow, 2 double yellow
+var _any_yellow := false ## true when any sector in `yellow` is non-zero (fast-out inside Race.step)
+var _in_step := false ## true during Race.step(); outside it, yellow_at() reads `yellow` directly for tests
 var _hold := PackedFloat64Array() ## how long each flag stays out after its cause has gone
+var _yellow_since := PackedFloat64Array() ## race clock when each sector last entered yellow from clear
 var _cause := PackedInt32Array()
 var _announced := PackedInt32Array() ## double yellow already called out in the feed
 var incidents := {} ## pair key -> {a, b, t, last, dv, at_fault, victim, under, vic_dmg}
-var give_back: Array = [] ## [{car (the one you passed), until, why}]
+var give_back: Array = [] ## [{car (the one you passed), until, why, extra}]
 var _gaps := {} ## car -> the player's gap to it last tick, for overtakes under yellow
+var _green_commit := {} ## car -> race clock when player was last overlapping/passing it under green
+var _ai_give_back := {} ## bot -> race clock until which it yields back after accidentally edging past player under yellow
+var _neutral_since := -100.0 ## race clock when the race last transitioned from green to neutral (SC / red)
+var _player_flag_since := -100.0 ## race clock when the player continuously entered a flagged state
+var _give_back_clear_t := -100.0 ## race clock when the player finished handing a place back
 var _over_t := 0.0 ## seconds you've spent too fast in a slow zone this episode
 var _over_warned := false
 var _wrecks: Array = [] ## [clock] of recent crashes, for pile-up red flags
@@ -88,6 +101,8 @@ func _init(race_: Race) -> void:
 	sec_len = track.L / n_sec
 	yellow.resize(n_sec)
 	_hold.resize(n_sec)
+	_yellow_since.resize(n_sec)
+	_yellow_since.fill(-100.0)
 	_cause.resize(n_sec)
 	_announced.resize(n_sec)
 	sc = RaceCar.new()
@@ -100,10 +115,23 @@ func _init(race_: Race) -> void:
 	sc.tyre = {"c": "M", "wear": 1.0, "temp": 1.0}
 
 # ---------------- queries ----------------
+func begin_tick() -> void:
+	_any_yellow = false
+	for k in n_sec:
+		if yellow[k] > 0:
+			_any_yellow = true
+			break
+	_in_step = true
+
+func end_tick() -> void:
+	_in_step = false
+
 func sector_of(s: float) -> int:
 	return clampi(int(track.wrap_s(s) / sec_len), 0, n_sec - 1)
 
 func yellow_at(s: float) -> int:
+	if _in_step and not _any_yellow:
+		return 0
 	return yellow[sector_of(s)]
 
 ## Racing is neutralised: nobody may overtake anywhere.
@@ -113,9 +141,110 @@ var neutral: bool:
 var sc_on_track: bool:
 	get: return sc_state == "out" or sc_state == "in"
 
-## No overtaking for this car right now (its own sector or the next one is flagged, or the race is neutral).
+## No overtaking for this car right now (its own sector or the approach up to YELLOW_LOOK ahead is flagged, or neutral).
 func no_pass(car: RaceCar) -> bool:
-	return neutral or yellow_at(car.s) > 0 or yellow_at(car.s + 80.0) > 0
+	if neutral:
+		return true
+	if _in_step and not _any_yellow:
+		return false
+	return yellow[sector_of(car.s)] > 0 or yellow[sector_of(car.s + 60.0)] > 0 or yellow[sector_of(car.s + YELLOW_LOOK)] > 0
+
+## Whether this bot is currently owed a place back by the player (may overtake the player even under yellow / SC).
+func may_repass_player(car: RaceCar) -> bool:
+	for gb in give_back:
+		if gb.car == car:
+			return true
+	return false
+
+## Whether the player is actively giving a place back or just accelerating away after completing one.
+func _player_yielding() -> bool:
+	return not give_back.is_empty() or (race.clock - _give_back_clear_t < GIVE_BACK_RECOVER)
+
+## Whether `car` is running ahead of an owed car (between the owed car and the player).
+func _ahead_of_owed(car: RaceCar) -> bool:
+	if give_back.is_empty():
+		return false
+	for gb in give_back:
+		var owed: RaceCar = gb.car
+		if owed != car and _running(owed):
+			var ahead_of_owed := track.rel(car.s - owed.s)
+			if ahead_of_owed > 0.0 and ahead_of_owed < 80.0:
+				return true
+	return false
+
+## Whether `other` is a non-owed car sitting just behind the player while `car` is owed a place back.
+func _between_owed_and_player(car: RaceCar, other: RaceCar) -> bool:
+	if not may_repass_player(car) or may_repass_player(other):
+		return false
+	var p := race.player
+	if not p or other == p or not _running(p):
+		return false
+	var to_p := track.rel(p.s - other.s)
+	return to_p > 0.0 and to_p < 45.0
+
+## Whether `car` (a non-owed bot) must hold behind the player during a give-back and its brief re-acceleration,
+## even if the yellow flag has just cleared.
+func hold_behind_player(car: RaceCar) -> bool:
+	if not _player_yielding() or may_repass_player(car):
+		return false
+	var p := race.player
+	if not p or car == p or not _running(p):
+		return false
+	var g := track.rel(p.s - car.s)
+	if g <= 0.0 or g > 80.0:
+		return false
+	if not give_back.is_empty() and not no_pass(car) and _ahead_of_owed(car):
+		# under green, don't hold a car that is already between the owed car and the player (avoids deadlock)
+		return false
+	return true
+
+## Whether `o` is held up by another running car just ahead of it (queueing, not stalled on its own).
+func _queued_behind_another(o: RaceCar) -> bool:
+	for c in race.cars:
+		if c == o or c.mode != "race" or c.finished or (c.dnf and not c.stranded):
+			continue
+		var g := track.rel(c.s - o.s)
+		if g > 0.0 and g < 18.0:
+			return true
+	return sc_on_track and track.rel(sc.s - o.s) > 0.0 and track.rel(sc.s - o.s) < 18.0
+
+## Whether `o` is a stricken / off-track / crawling obstacle that an AI may drive past under yellow / SC.
+func _is_stricken_for_ai(o: RaceCar, passer: RaceCar) -> bool:
+	if o.dnf or o.finished or o.mode == "pit" or o.stranded or o.sc_waved:
+		return true
+	if o.out_of_fuel or o.uturn or o.recover_t > 0.0:
+		return true
+	var off := absf(SimUtil.wrap_angle(o.heading - track.heading(o.s)))
+	if off > 0.65:
+		return true
+	var half := track.half_at(o.s)
+	var player_yielding := o.is_player and _player_yielding()
+	if absf(o.d) > half + (1.8 if player_yielding else 1.0):
+		return true
+	var vo := _speed(o)
+	if player_yielding:
+		# player slowed down to hand back a place: non-owed bots must still hold unless the player is practically stopped
+		return vo < 1.5
+	if vo < 4.0 and not _queued_behind_another(o):
+		return true
+	if race.clock - o.spin_t < 2.5 and (vo < 10.0 or absf(o.d) > half + 0.5):
+		return true
+	if o.damage >= REPAIR_AT and vo < _speed(passer) * 0.65:
+		return true
+	return false
+
+## Whether bot `car` is allowed to overtake `other` right now (single source of truth for traffic & limit_speed).
+func can_pass(car: RaceCar, other: RaceCar) -> bool:
+	if other.is_player:
+		if may_repass_player(car):
+			return true
+		if hold_behind_player(car):
+			return _is_stricken_for_ai(other, car)
+	if _between_owed_and_player(car, other):
+		return true
+	if not no_pass(car) and not no_pass(other):
+		return true
+	return _is_stricken_for_ai(other, car)
 
 ## The player is driving under a flag (the learning AI doesn't learn from these laps).
 func slowed(car: RaceCar) -> bool:
@@ -329,11 +458,12 @@ func step(dt: float) -> void:
 	_update_yellows(dt)
 	_recover(dt)
 	# stewards decide a few seconds after the dust settles
-	for key in incidents.keys():
-		var inc: Dictionary = incidents[key]
-		if race.clock - inc.last > 4.0 and race.clock - inc.t > 7.0:
-			incidents.erase(key)
-			_decide(inc)
+	if not incidents.is_empty():
+		for key in incidents.keys():
+			var inc: Dictionary = incidents[key]
+			if race.clock - inc.last > 4.0 and race.clock - inc.t > 7.0:
+				incidents.erase(key)
+				_decide(inc)
 	_player_rules(dt)
 	if _tick <= 0.0:
 		_tick = 0.5
@@ -402,7 +532,8 @@ func _update_yellows(dt: float) -> void:
 	for c in race.cars:
 		if c.finished or c.mode == "pit" or c.recovered or (c.dnf and not c.stranded):
 			continue
-		var on_track := absf(c.d) < track.half + 0.6
+		var half := track.half_at(c.s)
+		var on_track := absf(c.d) < half + 0.6
 		var lvl := 0
 		var trouble := false
 		if c.stranded:
@@ -411,10 +542,11 @@ func _update_yellows(dt: float) -> void:
 		elif settle:
 			var off := absf(SimUtil.wrap_angle(c.heading - track.heading(c.s)))
 			var v := _speed(c)
-			if off > 1.0 or (v < 4.0 and not neutral):
+			var yielding_slow := c.is_player and not give_back.is_empty() and off <= 1.0 and absf(c.d) <= half + 1.0
+			if off > 1.0 or (v < 4.0 and not neutral and not yielding_slow and not _queued_behind_another(c)):
 				lvl = 2 if on_track else 1
 				trouble = off > 1.0 or v < 2.0 # a crawl is a queue, not a wreck
-			elif absf(c.d) > track.half + 1.5:
+			elif absf(c.d) > half + 1.5:
 				lvl = 1
 			if lvl > 0:
 				c.spin_t = race.clock
@@ -454,23 +586,33 @@ func _update_yellows(dt: float) -> void:
 			log_rc("Yellow flags around the whole circuit — no overtaking, slow down", "warn")
 	else:
 		_fcy = false
+	var any_y := false
 	for k in n_sec:
 		var c := _cause[k]
 		if c > 0:
+			if yellow[k] == 0:
+				_yellow_since[k] = race.clock
 			if c == 2 and yellow[k] < 2 and _announced[k] == 0 and flag == "green":
 				_announced[k] = 1
 				var name := track.sector_name((k + 0.5) * sec_len)
 				log_rc("Double yellow flags%s — slow down, no overtaking" % (" at " + name if name != "" else " in sector %d" % (k + 1)), "warn")
 			yellow[k] = c
 			_hold[k] = 4.0
+			any_y = true
 		elif yellow[k] > 0:
 			_hold[k] -= dt
 			if _hold[k] <= 0.0:
 				yellow[k] = 0
+				_yellow_since[k] = -100.0
 				_announced[k] = 0
+			else:
+				any_y = true
+	_any_yellow = any_y
 
 ## Marshals push the stranded cars away: quickly if they're off the road, under the safety car if not.
 func _recover(dt: float) -> void:
+	if not race.any_stranded:
+		return
 	for c in race.cars:
 		if not c.stranded or _speed(c) > 0.3:
 			continue
@@ -485,6 +627,8 @@ func _recover(dt: float) -> void:
 				log_rc("The marshals have cleared %s car" % ("your" if c.is_player else _short(c) + "'s"), "info")
 
 func _stranded_on_track() -> int:
+	if not race.any_stranded:
+		return 0
 	var n := 0
 	for c in race.cars:
 		if c.stranded and _speed(c) < 0.5 and absf(c.d) < track.half + 0.6:
@@ -492,6 +636,8 @@ func _stranded_on_track() -> int:
 	return n
 
 func _stranded() -> int:
+	if not race.any_stranded:
+		return 0
 	var n := 0
 	for c in race.cars:
 		if c.stranded:
@@ -528,6 +674,8 @@ func _escalate() -> void:
 
 # ---------------- safety car ----------------
 func deploy_sc(reason: String) -> void:
+	if flag == "green":
+		_neutral_since = race.clock
 	flag = "sc"
 	sc_state = "waiting"
 	sc_since = race.clock
@@ -701,6 +849,8 @@ func on_line(car: RaceCar) -> void:
 	if flag == "sc_in" and (sc_state == "in" or sc_state == "garage") and not car.dnf:
 		flag = "green"
 		green_t = race.clock
+		_neutral_since = -100.0
+		_ai_give_back.clear()
 		_announced.fill(0)
 		for c in race.cars:
 			c.sc_waved = false
@@ -708,6 +858,8 @@ func on_line(car: RaceCar) -> void:
 
 # ---------------- red flag ----------------
 func red_flag(reason: String) -> void:
+	if flag == "green":
+		_neutral_since = race.clock
 	flag = "red"
 	red_state = "slowing"
 	red_t = 0.0
@@ -768,7 +920,16 @@ func _suspend_work() -> void:
 			c.history.append(want)
 		c.plan_stale = true
 	yellow.fill(0)
+	_any_yellow = false
 	_hold.fill(0.0)
+	_yellow_since.fill(-100.0)
+	if not give_back.is_empty():
+		log_rc("Pending give-back cancelled by red flag suspension", "info")
+	give_back.clear()
+	_ai_give_back.clear()
+	_green_commit.clear()
+	_gaps.clear()
+	_give_back_clear_t = -100.0
 	log_rc("The race is suspended — crews may repair the cars and change tyres. Restart behind the safety car in %d s" % int(RED_SUSPEND), "warn")
 
 func _restart() -> void:
@@ -790,10 +951,11 @@ func _restart() -> void:
 	log_rc("The race resumes behind the safety car — follow it out of the pit lane", "warn")
 
 # ---------------- AI behaviour under flags ----------------
-## Adjust a bot's speed and line target for the flags: slower in yellow sectors, a queue behind the
-## safety car, and a slow in-lap under a red flag.
-func limit_speed(car: RaceCar, t: Dictionary, mu: float) -> void:
-	var lvl := maxi(yellow_at(car.s), yellow_at(car.s + 60.0))
+## Adjust a bot's speed and line target for the flags: slower in yellow sectors, holding behind every
+## non-passable car across all lanes, a queue behind the safety car, and a slow in-lap under a red flag.
+## Accepts Race.TrafOut or Dictionary (tests).
+func limit_speed(car: RaceCar, t, mu: float) -> void:
+	var lvl := 0 if (_in_step and not _any_yellow) else maxi(yellow_at(car.s), maxi(yellow_at(car.s + 60.0), yellow_at(car.s + 100.0)))
 	var vT: float = t.vT
 	if lvl > 0:
 		vT *= YELLOW_PACE[lvl]
@@ -804,7 +966,7 @@ func limit_speed(car: RaceCar, t: Dictionary, mu: float) -> void:
 		var v_race := vT
 		var prof := car.prof if not car.prof.is_empty() else track.PROF # the car's own class
 		var v_prof := track.sample(prof, car.s + car.v * 0.12) * sqrt(mu)
-		vT = minf(vT, track.sample(prof, car.s + car.v * 0.12) * sqrt(mu) * pace)
+		vT = minf(vT, v_prof * pace)
 		# close up to whatever is physically ahead: the safety car or the next car in the queue
 		var ahead := _queue_ahead(car)
 		var gap: float = ahead[0]
@@ -821,15 +983,57 @@ func limit_speed(car: RaceCar, t: Dictionary, mu: float) -> void:
 				var room := 2.0 * 2.5 * ((gap - want) + maxf(0.0, gap - want - 15.0))
 				vT = minf(vT, sqrt(v_ahead * v_ahead + room))
 			else:
-				vT = minf(vT, maxf(0.0, v_ahead - (want - gap) * 0.5))
+				vT = minf(vT, maxf(0.0, v_ahead - (want - gap) * 0.9))
 		if car.sc_waved and sc_on_track:
 			var g := track.rel(sc.s - car.s)
 			if g < -8.0:
 				car.sc_waved = false
 			elif g < 45.0:
-				var lim := track.half - 1.0
+				var lim := track.half_at(car.s) - 1.0
 				t.dT = clampf(sc.d + (2.8 if sc.d < 0.0 else -2.8), -lim, lim)
+	elif no_pass(car) or yellow_at(car.s + YELLOW_LOOK + 40.0) > 0 or hold_behind_player(car):
+		# under local yellow flags or while the player is giving a place back to another car, hold behind
+		# every non-passable car ahead regardless of lateral lane so bots never overtake under yellow
+		vT = _hold_yellow_ahead(car, vT)
+	# safety net: if a bot's momentum still carried it past the player under yellow/give-back, yield right back
+	if not _ai_give_back.is_empty() and _ai_give_back.has(car):
+		var p := race.player
+		if p and _running(p):
+			var gp := track.rel(car.s - p.s)
+			if gp >= -1.0 and gp < 50.0:
+				if absf(car.d - p.d) < 2.2:
+					# move laterally out of the player's lane before braking hard so the player isn't brake-checked
+					vT = minf(vT, maxf(0.0, _speed(p) - 1.0))
+					var lim := track.half_at(car.s) - 1.2
+					var side := 1.0 if lim - p.d >= p.d + lim else -1.0
+					t.dT = clampf(p.d + side * 2.5, -lim, lim)
+					if t is Dictionary:
+						if t.has("room") and t.room.x <= t.room.y:
+							t.dT = clampf(t.dT, t.room.x, t.room.y)
+					elif t.has_room and t.room.x <= t.room.y:
+						t.dT = clampf(t.dT, t.room.x, t.room.y)
+				else:
+					vT = minf(vT, maxf(0.0, _speed(p) * 0.72 - 1.5))
 	t.vT = vT
+
+## Cap a bot's target speed so it stays behind every car ahead it may not pass (across all lateral lanes).
+func _hold_yellow_ahead(car: RaceCar, vT: float) -> float:
+	var car_v := _speed(car)
+	var want := maxf(7.0, 5.0 + 0.22 * car_v)
+	for o in race.cars:
+		if o == car or not _running(o):
+			continue
+		var g := track.rel(o.s - car.s)
+		if g <= 0.0 or g > 120.0:
+			continue
+		if can_pass(car, o):
+			continue
+		var v_o := _speed(o)
+		if g > want:
+			vT = minf(vT, sqrt(v_o * v_o + 2.0 * 3.5 * (g - want)))
+		else:
+			vT = minf(vT, maxf(0.0, v_o - (want - g) * 1.5))
+	return vT
 
 ## [gap, speed] to whatever is physically ahead of this car under a neutralisation: the safety car or
 ## the next running car; gap is INF when there is nothing.
@@ -837,7 +1041,13 @@ func _queue_ahead(car: RaceCar) -> Array:
 	var gap := INF
 	var v_ahead := 0.0
 	for o in race.cars:
-		if o == car or o.dnf or o.mode == "pit":
+		if o == car or o.dnf or o.finished or o.mode == "pit":
+			continue
+		if o.is_player and may_repass_player(car):
+			continue # reclaiming a place the player took under the safety car
+		if _between_owed_and_player(car, o):
+			continue # non-owed car sandwiched between owed car and player
+		if _is_stricken_for_ai(o, car):
 			continue
 		var g := track.rel(o.s - car.s)
 		if g > 0.0 and g < gap:
@@ -853,12 +1063,106 @@ func _queue_ahead(car: RaceCar) -> Array:
 # ---------------- the player's obligations ----------------
 ## A car lies on the racing surface within reach ahead of (or just alongside) this position.
 func _blocked_ahead(s: float) -> bool:
+	if not race.any_stranded:
+		return false
 	for c in race.cars:
-		if c.stranded and absf(c.d) < track.half + 1.0:
+		if c.stranded and absf(c.d) < track.half_at(c.s) + 1.0:
 			var g := track.rel(c.s - s)
 			if g > -40.0 and g < 260.0:
 				return true
 	return false
+
+## Whether an owed car can no longer take its place back (stricken, pitting, spun, stalled, or out).
+## Never checks `_blocked_ahead(p.s)` so approaching a wreck under SC cannot cancel an active give-back.
+func _owed_car_invalid(o: RaceCar) -> bool:
+	if not _running(o):
+		return true
+	if o.sc_waved or o.stranded or o.out_of_fuel or o.uturn or o.recover_t > 0.0:
+		return true
+	if o.pit_request and track.pit_blend(o.s) > 0.05:
+		return true
+	if race.clock - o.spin_t < 3.0:
+		return true
+	if absf(SimUtil.wrap_angle(o.heading - track.heading(o.s))) > 0.45:
+		return true
+	if absf(o.d) > track.half_at(o.s) + 0.5:
+		return true
+	var vo := _speed(o)
+	if vo < 4.0 and not _queued_behind_another(o):
+		return true
+	if o.damage >= REPAIR_AT and vo < 8.0:
+		return true
+	return false
+
+## Whether `o` is stricken, off-track, pitting, or crawling so passing it under yellow/SC is fair (not an overtake).
+func _is_fair_pass_target(o: RaceCar, p: RaceCar) -> bool:
+	if o.sc_waved or o.stranded or o.out_of_fuel or o.uturn or o.recover_t > 0.0:
+		return true
+	if race.clock - o.spin_t < 3.0:
+		return true
+	var vo := _speed(o)
+	var prof := o.prof if not o.prof.is_empty() else track.PROF
+	if (vo < 4.0 and not _queued_behind_another(o)) or (vo < 8.0 and not _queued_behind_another(o) and track.sample(prof, o.s) > 12.0):
+		return true
+	if absf(SimUtil.wrap_angle(o.heading - track.heading(o.s))) > 0.45:
+		return true
+	if absf(o.d) > track.half_at(o.s) + 0.5:
+		return true
+	if o.pit_request and track.pit_blend(o.s) > 0.05:
+		return true
+	if _blocked_ahead(p.s):
+		return true
+	if o.damage >= REPAIR_AT and vo < _speed(p) * 0.75:
+		return true
+	return false
+
+## Settle any unreturned give-backs when the player finishes the race.
+func settle_player_finish() -> void:
+	var p := race.player
+	if not p or give_back.is_empty():
+		return
+	for gb in give_back:
+		var o: RaceCar = gb.car
+		if not o.dnf and not o.finished and not _owed_car_invalid(o):
+			penalise(p, 5, "overtaking %s %s" % [_short(o), gb.why])
+	give_back.clear()
+
+func _clear_player_trackers() -> void:
+	_gaps.clear()
+	_green_commit.clear()
+	_ai_give_back.clear()
+	_player_flag_since = -100.0
+	_over_t = 0.0
+	_over_warned = false
+
+func _step_give_back(dt: float, p: RaceCar) -> void:
+	for i in range(give_back.size() - 1, -1, -1):
+		var gb: Dictionary = give_back[i]
+		var o: RaceCar = gb.car
+		if _owed_car_invalid(o):
+			give_back.remove_at(i)
+			if give_back.is_empty():
+				_give_back_clear_t = race.clock
+			var reason := "car pitting" if (o.mode == "pit" or (o.pit_request and track.pit_blend(o.s) > 0.05)) else ("car finished" if o.finished else "car off pace or stricken")
+			log_rc("Give-back to %s cancelled — %s" % [_short(o), reason], "info")
+			continue
+		var g_gb := track.rel(o.s - p.s)
+		if g_gb > 0.0 and g_gb < 200.0:
+			give_back.remove_at(i)
+			if give_back.is_empty():
+				_give_back_clear_t = race.clock
+			log_rc("Place given back to %s — no further action" % _short(o), "rc")
+			continue
+		if flag == "red":
+			gb.until = float(gb.until) + dt
+			continue
+		var extra: float = float(gb.get("extra", 0.0))
+		if g_gb < 0.0 and g_gb > -35.0 and _speed(p) < _speed(o) - 1.0 and extra < GIVE_BACK_EXTRA_MAX:
+			gb.until = float(gb.until) + dt
+			gb.extra = extra + dt
+		if race.clock > float(gb.until):
+			give_back.remove_at(i)
+			penalise(p, 5, "overtaking %s %s" % [_short(o), gb.why])
 
 ## Share of the racing line's speed limit the player may use right now, or 0 when nothing limits them.
 func _cap_frac(p: RaceCar) -> float:
@@ -878,7 +1182,8 @@ func speed_cap(p: RaceCar) -> float:
 	if frac <= 0.0:
 		return 0.0
 	var mu: float = race.tyres.tyre_grip(p.tyre, race.weather.wet)
-	return track.sample(track.PROF, p.s) * sqrt(mu) * frac
+	var prof := p.prof if not p.prof.is_empty() else track.PROF
+	return track.sample(prof, p.s) * sqrt(mu) * frac
 
 ## What the V limiter holds the car to: the flag speed cap, brought down early enough for the slower
 ## stretches ahead, and under a neutralisation never faster than lets the car stop short of the one in front
@@ -889,10 +1194,11 @@ func limiter_cap(p: RaceCar) -> float:
 		return 0.0
 	var mu: float = race.tyres.tyre_grip(p.tyre, race.weather.wet)
 	var root := sqrt(mu) * frac
-	var cap := track.sample(track.PROF, p.s) * root
+	var prof := p.prof if not p.prof.is_empty() else track.PROF
+	var cap := track.sample(prof, p.s) * root
 	var x := 10.0
 	while x <= LIMITER_LOOK:
-		var va: float = track.sample(track.PROF, p.s + x) * root
+		var va: float = track.sample(prof, p.s + x) * root
 		cap = minf(cap, sqrt(va * va + 2.0 * LIMITER_DECEL * x))
 		x += 10.0
 	if neutral:
@@ -908,51 +1214,107 @@ func limiter_cap(p: RaceCar) -> float:
 
 func _player_rules(dt: float) -> void:
 	var p := race.player
-	var driving := race.phase == "racing" and _running(p) and p.control == "free"
-	if not driving:
-		_gaps.clear()
-		_over_t = 0.0
+	if not p or race.phase != "racing":
+		_clear_player_trackers()
 		return
+	if p.dnf:
+		give_back.clear()
+		_clear_player_trackers()
+		return
+	if p.finished:
+		if not p.running:
+			settle_player_finish()
+		else:
+			give_back.clear()
+		_clear_player_trackers()
+		return
+	if p.mode == "pit":
+		for i in range(give_back.size() - 1, -1, -1):
+			var gb: Dictionary = give_back[i]
+			var o: RaceCar = gb.car
+			if _owed_car_invalid(o) or o.pos < p.pos or track.rel(o.s - p.s) > 0.0:
+				give_back.remove_at(i)
+				if give_back.is_empty():
+					_give_back_clear_t = race.clock
+				if _owed_car_invalid(o):
+					log_rc("Give-back to %s cancelled — car off pace or pitting" % _short(o), "info")
+				else:
+					log_rc("Place given back to %s in the pit lane — no further action" % _short(o), "info")
+			else:
+				gb.until = float(gb.until) + dt
+		_clear_player_trackers()
+		return
+	if p.control != "free":
+		_clear_player_trackers()
+		_step_give_back(dt, p)
+		return
+	var sec := sector_of(p.s)
+	var y_lvl := yellow[sec]
+	var in_flagged := neutral or y_lvl > 0
+	if not in_flagged:
+		_player_flag_since = -100.0
+	elif _player_flag_since < 0.0:
+		_player_flag_since = race.clock
+	var flag_since := -100.0
+	if neutral:
+		flag_since = minf(_neutral_since, _yellow_since[sec]) if y_lvl > 0 else _neutral_since
+	elif y_lvl > 0:
+		flag_since = _yellow_since[sec]
+	var sudden_flag := in_flagged and (race.clock - flag_since < YELLOW_REACT) and (race.clock - _player_flag_since < YELLOW_REACT)
 	var why := ""
 	if flag == "red":
 		why = "under the red flag"
 	elif neutral:
 		why = "under the safety car"
-	# overtakes in a flagged zone must be handed back
+	elif y_lvl > 0:
+		why = "under yellow flags"
+	var p_len := p.class_model.spec.length if p.class_model and p.class_model.spec else race.spec.length
+	# overtakes in a flagged zone must be handed back (except passes already underway under green,
+	# or caught by a flag that just flashed out with no reaction time)
 	for o in race.cars:
 		if o == p or not _running(o):
 			_gaps.erase(o)
+			_green_commit.erase(o)
+			_ai_give_back.erase(o)
 			continue
 		var g := track.rel(o.s - p.s)
 		if absf(g) > 30.0:
 			_gaps.erase(o)
+			_green_commit.erase(o)
 			continue
 		var prev = _gaps.get(o)
 		_gaps[o] = g
+		if not in_flagged:
+			var o_len := o.class_model.spec.length if o.class_model and o.class_model.spec else race.spec.length
+			var overlap := maxf(p_len, o_len) + 0.5
+			if g > 0.0 and (g <= overlap or (g <= overlap + 2.0 and absf(p.d - o.d) >= 1.1 and _speed(p) > _speed(o) + 0.5)):
+				_green_commit[o] = race.clock
+		if g > 10.0:
+			_green_commit.erase(o)
 		if prev == null:
 			continue
 		if prev > 0.0 and g <= 0.0:
-			var w := why
-			if w == "" and (yellow_at(p.s) > 0 or yellow_at(o.s) > 0):
-				w = "under yellow flags"
-			var fair := o.sc_waved or o.stranded or _speed(o) < 8.0 or race.clock - o.spin_t < 3.0 or absf(o.d) > track.half + 0.5
-			# steering round a wreck or a limping car is not overtaking
-			fair = fair or _blocked_ahead(p.s) or (o.damage >= REPAIR_AT and _speed(o) < _speed(p) * 0.75)
-			if w != "" and not fair:
-				give_back.append({"car": o, "until": race.clock + GIVE_BACK, "why": w})
-				log_rc("You passed %s %s — give the place back" % [_short(o), w], "rc")
-		elif prev < 0.0 and g >= 0.0:
-			for i in range(give_back.size() - 1, -1, -1):
-				if give_back[i].car == o:
-					give_back.remove_at(i)
-					log_rc("Place given back to %s — no further action" % _short(o), "rc")
-	for i in range(give_back.size() - 1, -1, -1):
-		var gb: Dictionary = give_back[i]
-		if not _running(gb.car):
-			give_back.remove_at(i)
-		elif race.clock > gb.until:
-			give_back.remove_at(i)
-			penalise(p, 5, "overtaking %s %s" % [_short(gb.car), gb.why])
+			var was_ai_gb: bool = _ai_give_back.has(o)
+			var started_green: bool = _green_commit.has(o) and (race.clock - float(_green_commit[o]) <= COMMIT_GRACE)
+			_green_commit.erase(o)
+			var fair := was_ai_gb or started_green or sudden_flag or _is_fair_pass_target(o, p)
+			if why != "" and not fair and not may_repass_player(o):
+				give_back.append({"car": o, "until": race.clock + GIVE_BACK, "why": why, "extra": 0.0})
+				log_rc("You passed %s %s — give the place back" % [_short(o), why], "rc")
+		elif (prev < 0.0 and g >= 0.0) or (prev == 0.0 and g > 0.0):
+			if not may_repass_player(o) and not o.sc_waved and not (not in_flagged and _ahead_of_owed(o)):
+				# a bot that was NOT owed a place somehow crept past the player under yellow or while yielding:
+				# make it give the place straight back and let the player re-pass freely
+				var illegal_ai := _player_yielding() or (in_flagged and not sudden_flag)
+				if illegal_ai and not _is_stricken_for_ai(p, o):
+					_ai_give_back[o] = race.clock + 10.0
+	_step_give_back(dt, p)
+	if not _ai_give_back.is_empty():
+		for o in _ai_give_back.keys():
+			var until: float = float(_ai_give_back[o])
+			var gp := track.rel(o.s - p.s)
+			if not _running(o) or race.clock > until or gp < -1.0 or gp > 50.0 or _is_stricken_for_ai(p, o):
+				_ai_give_back.erase(o)
 	# slow down under double yellows, and keep to the safety-car delta
 	var lim := speed_cap(p)
 	# picking a way past a wreck gets some leeway
@@ -1011,9 +1373,19 @@ func _player_flag() -> Dictionary:
 		elif p.mode == "pit":
 			sub = "Race suspended · wait in the pit lane"
 		return {"title": "RED FLAG", "sub": sub, "color": Color("#d81e1e"), "ink": Color.WHITE}
-	if not give_back.is_empty():
-		var gb: Dictionary = give_back[0]
-		return {"title": "GIVE THE PLACE BACK", "sub": "Let %s by · %d s" % [_short(gb.car), ceili(gb.until - race.clock)], "color": Color("#1a1a1a"), "ink": Color.WHITE}
+	if not give_back.is_empty() and _running(p):
+		var best: Dictionary = give_back[0]
+		var best_dist := absf(track.rel(best.car.s - p.s))
+		for i in range(1, give_back.size()):
+			var cand: Dictionary = give_back[i]
+			var dist := absf(track.rel(cand.car.s - p.s))
+			if dist < best_dist:
+				best = cand
+				best_dist = dist
+		var sub := "Let %s by · %d s" % [_short(best.car), maxi(1, ceili(float(best.until) - race.clock))]
+		if give_back.size() > 1:
+			sub += " (+%d more)" % (give_back.size() - 1)
+		return {"title": "GIVE THE PLACE BACK", "sub": sub, "color": Color("#1a1a1a"), "ink": Color.WHITE}
 	if flag == "sc":
 		var sub := "No overtaking · close up to the queue" if sc_state != "waiting" else "Safety car deployed · no overtaking"
 		return {"title": "SAFETY CAR", "sub": sub, "color": Color("#ffd21a"), "ink": Color.BLACK}
@@ -1021,7 +1393,7 @@ func _player_flag() -> Dictionary:
 		return {"title": "SAFETY CAR IN", "sub": "Restart at the line · no overtaking until then", "color": Color("#ffd21a"), "ink": Color.BLACK}
 	if p.dnf or p.finished or p.mode == "pit":
 		return {}
-	var lvl := maxi(yellow_at(p.s), yellow_at(p.s + 120.0))
+	var lvl := maxi(yellow_at(p.s), yellow_at(p.s + YELLOW_LOOK))
 	if lvl == 2:
 		return {"title": "DOUBLE YELLOW", "sub": "Slow down, be ready to stop · no overtaking", "color": Color("#ffd21a"), "ink": Color.BLACK}
 	if lvl == 1:

@@ -27,9 +27,15 @@ const CROWD_SLOTS := 3 ## grandstands heard at once, the nearest
 const SHOT_SLOTS := 8 ## one-shots (hits, wheel guns, cheers) playing at once in the world
 const CAR_SHOT_SLOTS := 4 ## ... and on the player's car
 const HEAR := 260.0 ## m: a car further from the camera than this is not heard
+const HEAR_SQ := HEAR * HEAR
 const HEAR_CROWD := 320.0
+const HEAR_CROWD_SQ := HEAR_CROWD * HEAR_CROWD
 const HEAR_HIT := 420.0
+const HEAR_HIT_SQ := HEAR_HIT * HEAR_HIT
 const HEAR_PIT := 90.0 ## m: another crew's pit stop is heard this close
+const HEAR_PIT_SQ := HEAR_PIT * HEAR_PIT
+const SLOT_INTERVAL := 0.1 ## s: 10 Hz engine/crowd slot reassignment
+const ENGINE_HYST_SQ := 0.85 * 0.85
 const ONBOARD := [0, 1, 2, 6, 7] ## camera modes that ride with the car (RaceWorld.camera_mode)
 const IN_CAR := [2, 6, 7] ## ... and of those, the ones on the car itself, where the wind is loudest
 const BARRIER_HIT := 1.5 ## m/s closing speed from which a barrier contact is a crash, not a scrape
@@ -64,19 +70,32 @@ const JACK_DB := -9.0
 const CAR_BUS_FLOOR := -30.0 ## dB: from a camera off the car, the player's car is never quieter than this
 
 static var _streams := {}
+static var _wc_race_id := -1
+static var _wc_car_id := -1
+static var _wc_clock := -1.0
+static var _wc_x := NAN
+static var _wc_y := NAN
+static var _wc_h := NAN
+static var _wc_out := PackedFloat32Array([0.0, 0.0, 0.0])
 
 var game: Node ## the Game, which owns the race, the world and RaceAudio
 var world: Node3D
 var _race: Race = null
 var _car_bus := -1
 var _world_bus := -1
+var _car_panner: AudioEffectPanner = null
+var _car_lp: AudioEffectLowPassFilter = null
 var _engines: Array[Voice] = []
 var _squeals: Array[Voice] = []
 var _engine_car: Array[int] = [] ## car id per engine slot, -1 free
+var _engine_car_ref: Array[RaceCar] = []
+var _engine_vis_ref: Array[Node3D] = []
 var _engine_last := PackedVector3Array() ## each slot's position last frame, for its speed
 var _engine_doppler := PackedFloat32Array()
+var _engine_slot_t := 0.0
 var _crowds: Array[Voice] = []
 var _crowd_stand: Array[int] = []
+var _crowd_slot_t := 0.0
 var _stands := PackedVector3Array() ## where each grandstand's crowd sits
 var _stands_root: Node = null ## the track the stands were found on
 var _shots: Array[AudioStreamPlayer3D] = []
@@ -90,12 +109,21 @@ var _scrape: Voice
 var _wind: Voice
 var _spray: Voice
 var _rain: Voice
+var _flat_voices: Array[Voice] = []
 var _last_hit := {} ## pair key -> [time, closing speed]
 var _pits := {} ## car id -> {start, events: [[t, sound, pitch]], next}
 var _cam_last := Vector3.ZERO
 var _cam_vel := Vector3.ZERO
 var _cam_mode := -1
 var _bus_db := 0.0
+var _last_bus_db := INF
+var _last_bus_pan := INF
+var _last_bus_cutoff := -1.0
+var _last_bus_lp_on := -1
+var _last_car_mute := -1
+var _last_world_mute := -1
+var _silenced := false
+var _pause_stopped_shots := false
 var _phase := ""
 var _winner_cheered := false
 var _player_cheered := false
@@ -121,6 +149,8 @@ func _ready() -> void:
 		lp.cutoff_hz = 20000.0
 		AudioServer.add_bus_effect(_car_bus, lp)
 		AudioServer.set_bus_effect_enabled(_car_bus, 1, false)
+	_car_panner = AudioServer.get_bus_effect(_car_bus, 0) as AudioEffectPanner
+	_car_lp = AudioServer.get_bus_effect(_car_bus, 1) as AudioEffectLowPassFilter
 	_kerb = _flat("kerb", "CarFx")
 	_gravel = _flat("gravel", "CarFx")
 	_grass = _flat("grass", "CarFx")
@@ -128,6 +158,7 @@ func _ready() -> void:
 	_wind = _flat("wind", "CarFx")
 	_spray = _flat("spray", "CarFx")
 	_rain = _flat("rain", "World")
+	_flat_voices = [_kerb, _gravel, _grass, _scrape, _wind, _spray, _rain]
 	for i in CAR_SHOT_SLOTS:
 		var p := AudioStreamPlayer.new()
 		p.bus = "CarFx"
@@ -219,17 +250,30 @@ static func doppler(src: Vector3, src_v: Vector3, lis: Vector3, lis_v: Vector3) 
 
 ## What a car's wheels are on: [kerb, grass, gravel], each the share of the four wheels (0..1).
 static func wheel_contact(race: Race, car: RaceCar) -> PackedFloat32Array:
+	var rid := race.get_instance_id()
+	if rid == _wc_race_id and car.id == _wc_car_id and race.clock == _wc_clock \
+			and car.x == _wc_x and car.y == _wc_y and car.heading == _wc_h:
+		return _wc_out
 	var out := PackedFloat32Array([0.0, 0.0, 0.0])
 	var tr := race.track
 	var wx := race.phys.WX # where the wheels sit on the car (no set-up moves them)
 	var wy := race.phys.WY
 	var ch := cos(car.heading)
 	var sh := sin(car.heading)
-	var nx := tr.sample(tr.NX, car.s)
-	var ny := tr.sample(tr.NY, car.s)
+	var s_wrap := tr.wrap_s(car.s)
+	var fi := s_wrap / tr.step
+	var i0 := int(fi) % tr.n
+	var i1 := (i0 + 1) % tr.n
+	var frac := fi - floorf(fi)
+	var nx := tr.sample_at(tr.NX, i0, i1, frac)
+	var ny := tr.sample_at(tr.NY, i0, i1, frac)
 	var kerbs := tr.cfg.kerb_style != "none"
 	var inner := tr.half - tr.cfg.kerb_width * 0.54
 	var outer := tr.half + tr.cfg.kerb_width * 0.46
+	var cos_dh := 0.0
+	if kerbs:
+		var tr_h := atan2(tr.sample_at(tr.TY, i0, i1, frac), tr.sample_at(tr.TX, i0, i1, frac))
+		cos_dh = cos(car.heading - tr_h)
 	for i in 4:
 		var ox := wx[i] * ch - wy[i] * sh
 		var oy := wx[i] * sh + wy[i] * ch
@@ -246,13 +290,20 @@ static func wheel_contact(race: Race, car: RaceCar) -> PackedFloat32Array:
 		if not kerbs:
 			continue
 		# the kerbs line the inside of every bend (RaceWorld._build_kerbs), a sample at a time
-		var s := tr.wrap_s(car.s + wx[i] * cos(car.heading - tr.heading(car.s)))
+		var s := tr.wrap_s(car.s + wx[i] * cos_dh)
 		var k := tr.KC[int(s / tr.step) % tr.n]
 		if absf(k) < 1.0 / 180.0:
 			continue
 		var d := (car.d + ox * nx + oy * ny) * signf(k)
 		if d >= inner and d <= outer:
 			out[0] += 0.25
+	_wc_race_id = rid
+	_wc_car_id = car.id
+	_wc_clock = race.clock
+	_wc_x = car.x
+	_wc_y = car.y
+	_wc_h = car.heading
+	_wc_out = out
 	return out
 
 ## Whether a car is up against a barrier (within a few centimetres of it, where Race.barrier_contact leaves it).
@@ -260,20 +311,33 @@ static func touching_barrier(race: Race, car: RaceCar) -> bool:
 	if car.control != "free":
 		return false
 	var tr := race.track
-	var lim := tr.limits(car.s)
-	var hl := race.spec.length / 2.0
-	var hw := race.spec.width / 2.0
-	var nx := tr.sample(tr.NX, car.s)
-	var ny := tr.sample(tr.NY, car.s)
+	tr.limits_into(car.s)
+	var lim_lo := tr.lim_lo
+	var lim_hi := tr.lim_hi
+	var hl := race.spec.length * 0.5
+	var hw := race.spec.width * 0.5
+	if car.d + hl <= lim_hi - 0.04 and car.d - hl >= lim_lo + 0.04:
+		return false
+	var s_wrap := tr.wrap_s(car.s)
+	var fi := s_wrap / tr.step
+	var i0 := int(fi) % tr.n
+	var i1 := (i0 + 1) % tr.n
+	var frac := fi - floorf(fi)
+	var nx := tr.sample_at(tr.NX, i0, i1, frac)
+	var ny := tr.sample_at(tr.NY, i0, i1, frac)
 	var ch := cos(car.heading)
 	var sh := sin(car.heading)
-	for c in [[hl, hw], [hl, -hw], [-hl, hw], [-hl, -hw]]:
-		var ox: float = c[0] * ch - c[1] * sh
-		var oy: float = c[0] * sh + c[1] * ch
-		var d: float = car.d + ox * nx + oy * ny
+	var hi_thr := lim_hi + hw - 0.04
+	var lo_thr := lim_lo - hw + 0.04
+	for ci in 4:
+		var cx := hl if ci < 2 else -hl
+		var cy := hw if (ci & 1) == 0 else -hw
+		var ox := cx * ch - cy * sh
+		var oy := cx * sh + cy * ch
+		var d := car.d + ox * nx + oy * ny
 		# (the far edge of an open verge is soft ground, nothing to scrape: Track.VERGE_OPEN)
-		if d > lim[1] + hw - 0.04 and tr.verge_kind(car.s, 1.0) != Track.VERGE_OPEN \
-				or d < lim[0] - hw + 0.04 and tr.verge_kind(car.s, -1.0) != Track.VERGE_OPEN:
+		if d > hi_thr and tr.verge_kind(car.s, 1.0) != Track.VERGE_OPEN \
+				or d < lo_thr and tr.verge_kind(car.s, -1.0) != Track.VERGE_OPEN:
 			return true
 	return false
 
@@ -306,20 +370,32 @@ func _process(delta: float) -> void:
 	if not on:
 		if race:
 			race.impacts.clear()
-		_silence()
+		_silence(delta)
 		return
+	_silenced = false
+	_pause_stopped_shots = false
 	if _engines.is_empty():
 		_build_world_voices()
 	var muted: bool = game.audio.muted if is_instance_valid(game.audio) else false
-	AudioServer.set_bus_mute(_car_bus, muted)
-	AudioServer.set_bus_mute(_world_bus, muted or AudioSettings.effects_silent())
+	var car_mute_i := 1 if muted else 0
+	if car_mute_i != _last_car_mute:
+		_last_car_mute = car_mute_i
+		AudioServer.set_bus_mute(_car_bus, muted)
+	var world_muted := muted or AudioSettings.effects_silent()
+	var world_mute_i := 1 if world_muted else 0
+	if world_mute_i != _last_world_mute:
+		_last_world_mute = world_mute_i
+		AudioServer.set_bus_mute(_world_bus, world_muted)
 	_clock += delta
 
 	var cam: Camera3D = world.camera
 	var cam_pos := cam.global_position
 	# a cut (or a new camera) is not the camera flying through the air: no Doppler from it
-	if cam_pos.distance_to(_cam_last) > 25.0 or world.camera_mode != _cam_mode or delta <= 0.0:
+	var cam_cut: bool = cam_pos.distance_squared_to(_cam_last) > 625.0 or world.camera_mode != _cam_mode or delta <= 0.0
+	if cam_cut:
 		_cam_vel = Vector3.ZERO
+		_engine_slot_t = 0.0
+		_crowd_slot_t = 0.0
 	else:
 		_cam_vel = _cam_vel.lerp((cam_pos - _cam_last) / delta, minf(1.0, delta * 10.0))
 	_cam_last = cam_pos
@@ -349,9 +425,27 @@ func _start(race: Race) -> void:
 	_phase = race.phase if race else ""
 	_winner_cheered = false
 	_player_cheered = false
+	_silenced = false
+	_pause_stopped_shots = false
+	_engine_slot_t = 0.0
+	_crowd_slot_t = 0.0
+	_last_bus_db = INF
+	_last_bus_pan = INF
+	_last_bus_cutoff = -1.0
+	_last_bus_lp_on = -1
+	_last_car_mute = -1
+	_last_world_mute = -1
 	_engine_car.fill(-1)
+	_engine_car_ref.fill(null)
+	_engine_vis_ref.fill(null)
 	_crowd_stand.fill(-1)
-	for v in _engines + _squeals + _crowds:
+	for v in _engines:
+		v.gain = 0.0
+		v.player.stop()
+	for v in _squeals:
+		v.gain = 0.0
+		v.player.stop()
+	for v in _crowds:
 		v.gain = 0.0
 		v.player.stop()
 	for p in _shots:
@@ -361,7 +455,7 @@ func _start(race: Race) -> void:
 
 func _exit_tree() -> void:
 	_start(null)
-	for v in [_kerb, _gravel, _grass, _scrape, _wind, _spray, _rain]:
+	for v in _flat_voices:
 		if v:
 			v.player.stop()
 	# the buses are global: don't leave a race's mute behind for whatever runs next
@@ -372,18 +466,43 @@ func _exit_tree() -> void:
 
 ## Out of the race (paused, on a menu, the race over): the loops die away quickly; a pause also stops the
 ## one-shots.
-func _silence() -> void:
-	var dt := get_process_delta_time()
-	for v in [_kerb, _gravel, _grass, _scrape, _wind, _spray, _rain]:
-		if v:
-			fade(v, dt)
-	for v in _engines + _squeals + _crowds:
-		fade(v, dt)
-	if game and game.paused:
+func _silence(dt := -1.0) -> void:
+	var is_paused: bool = game != null and game.paused
+	if is_paused and not _pause_stopped_shots:
 		for p in _shots:
 			p.stop()
 		for p in _car_shots:
 			p.stop()
+		_pause_stopped_shots = true
+	elif not is_paused:
+		_pause_stopped_shots = false
+	if _silenced:
+		return
+	if dt < 0.0:
+		dt = get_process_delta_time()
+	var any_active := false
+	for v in _flat_voices:
+		if v and (v.gain >= 0.004 or v.player.playing):
+			fade(v, dt)
+			if v.gain >= 0.004 or v.player.playing:
+				any_active = true
+	for v in _engines:
+		if v.gain >= 0.004 or v.player.playing:
+			fade(v, dt)
+			if v.gain >= 0.004 or v.player.playing:
+				any_active = true
+	for v in _squeals:
+		if v.gain >= 0.004 or v.player.playing:
+			fade(v, dt)
+			if v.gain >= 0.004 or v.player.playing:
+				any_active = true
+	for v in _crowds:
+		if v.gain >= 0.004 or v.player.playing:
+			fade(v, dt)
+			if v.gain >= 0.004 or v.player.playing:
+				any_active = true
+	if not any_active:
+		_silenced = true
 
 func _build_world_voices() -> void:
 	world.get_viewport().audio_listener_enable_3d = true
@@ -391,6 +510,8 @@ func _build_world_voices() -> void:
 		_engines.append(_spatial_voice("engine", NEAR, HEAR))
 		_squeals.append(_spatial_voice("squeal", NEAR, HEAR * 0.6))
 		_engine_car.append(-1)
+		_engine_car_ref.append(null)
+		_engine_vis_ref.append(null)
 		_engine_last.append(Vector3.ZERO)
 		_engine_doppler.append(1.0)
 	for i in CROWD_SLOTS:
@@ -417,14 +538,20 @@ func _update_car_bus(cam: Camera3D, car_pos: Vector3, delta: float) -> void:
 		cutoff = lerpf(16000.0, 2500.0, clampf((dist - 20.0) / 300.0, 0.0, 1.0))
 	# a camera change jumps to the new level; within a shot the level eases
 	_bus_db = db if world.camera_mode != _cam_mode else _bus_db + (db - _bus_db) * minf(1.0, delta * 8.0)
-	AudioServer.set_bus_volume_db(_car_bus, _bus_db)
-	var panner := AudioServer.get_bus_effect(_car_bus, 0) as AudioEffectPanner
-	if panner:
-		panner.pan = pan
-	var lp := AudioServer.get_bus_effect(_car_bus, 1) as AudioEffectLowPassFilter
-	if lp:
-		lp.cutoff_hz = cutoff
-		AudioServer.set_bus_effect_enabled(_car_bus, 1, not onboard)
+	if absf(_bus_db - _last_bus_db) > 0.02 or (_bus_db == 0.0 and _last_bus_db != 0.0):
+		_last_bus_db = _bus_db
+		AudioServer.set_bus_volume_db(_car_bus, _bus_db)
+	if _car_panner and (absf(pan - _last_bus_pan) > 0.005 or (pan == 0.0 and _last_bus_pan != 0.0)):
+		_last_bus_pan = pan
+		_car_panner.pan = pan
+	if _car_lp:
+		if absf(cutoff - _last_bus_cutoff) > 20.0:
+			_last_bus_cutoff = cutoff
+			_car_lp.cutoff_hz = cutoff
+		var lp_on_i := 0 if onboard else 1
+		if lp_on_i != _last_bus_lp_on:
+			_last_bus_lp_on = lp_on_i
+			AudioServer.set_bus_effect_enabled(_car_bus, 1, not onboard)
 
 func _update_player_car(race: Race, delta: float) -> void:
 	var p := race.player
@@ -451,53 +578,76 @@ func _update_player_car(race: Race, delta: float) -> void:
 ## The other cars nearest the camera get the engine slots. A car keeps its slot until another is clearly nearer,
 ## so a slot doesn't flap between two cars at much the same distance.
 func _update_engines(race: Race, cam_pos: Vector3, delta: float) -> void:
-	var cand: Array = []
-	var cars: Array = race.cars
-	if race.rc and race.rc.sc_state != "garage":
-		cars = cars + [race.rc.sc]
-	for car in cars:
-		if car.is_player or car.recovered or (car.dnf and absf(car.speed) < 0.1):
-			continue
-		var vis = world.visuals.get(car.id)
-		if not vis or not vis.visible:
-			continue
-		var dist: float = vis.global_position.distance_to(cam_pos)
-		if dist > HEAR:
-			continue
-		cand.append([dist * (0.85 if _engine_car.has(car.id) else 1.0), car, vis])
-	cand.sort_custom(func(a, b): return a[0] < b[0])
-	if cand.size() > ENGINE_SLOTS:
-		cand.resize(ENGINE_SLOTS)
-	var wanted := {}
-	for c in cand:
-		wanted[c[1].id] = c
-	# free the slots of cars no longer among the nearest, then give the newcomers the free slots
-	for i in ENGINE_SLOTS:
-		if _engine_car[i] >= 0 and not wanted.has(_engine_car[i]):
-			_engine_car[i] = -1
-	for c in cand:
-		if _engine_car.has(c[1].id):
-			continue
-		var free := _engine_car.find(-1)
-		if free < 0:
-			break
-		_engine_car[free] = c[1].id
-		_engines[free].gain = 0.0
-		_squeals[free].gain = 0.0
-		_engine_last[free] = c[2].global_position + Vector3.UP * 0.4
-		_engine_doppler[free] = 1.0
+	_engine_slot_t -= delta
+	if _engine_slot_t <= 0.0:
+		_engine_slot_t = SLOT_INTERVAL
+		var cand: Array = []
+		var visuals: Dictionary = world.visuals
+		for car in race.cars:
+			if car.is_player or car.recovered or (car.dnf and absf(car.speed) < 0.1):
+				continue
+			var vis: Node3D = visuals.get(car.id)
+			if not vis or not vis.visible:
+				continue
+			var d2: float = vis.global_position.distance_squared_to(cam_pos)
+			if d2 > HEAR_SQ:
+				continue
+			cand.append([d2 * (ENGINE_HYST_SQ if _engine_car.has(car.id) else 1.0), car, vis])
+		if race.rc and race.rc.sc_state != "garage":
+			var sc: RaceCar = race.rc.sc
+			if sc and not sc.recovered:
+				var sc_vis: Node3D = visuals.get(sc.id)
+				if sc_vis and sc_vis.visible:
+					var d2: float = sc_vis.global_position.distance_squared_to(cam_pos)
+					if d2 <= HEAR_SQ:
+						cand.append([d2 * (ENGINE_HYST_SQ if _engine_car.has(sc.id) else 1.0), sc, sc_vis])
+		cand.sort_custom(func(a, b): return a[0] < b[0])
+		if cand.size() > ENGINE_SLOTS:
+			cand.resize(ENGINE_SLOTS)
+		var wanted := {}
+		for c in cand:
+			wanted[c[1].id] = c
+		# free the slots of cars no longer among the nearest, then give the newcomers the free slots
+		for i in ENGINE_SLOTS:
+			if _engine_car[i] >= 0 and not wanted.has(_engine_car[i]):
+				_engine_car[i] = -1
+				_engine_car_ref[i] = null
+				_engine_vis_ref[i] = null
+		for c in cand:
+			var cid: int = c[1].id
+			var existing := _engine_car.find(cid)
+			if existing >= 0:
+				_engine_car_ref[existing] = c[1]
+				_engine_vis_ref[existing] = c[2]
+				continue
+			var free := _engine_car.find(-1)
+			if free < 0:
+				break
+			_engine_car[free] = cid
+			_engine_car_ref[free] = c[1]
+			_engine_vis_ref[free] = c[2]
+			_engines[free].gain = 0.0
+			_squeals[free].gain = 0.0
+			_engine_last[free] = c[2].global_position + Vector3.UP * 0.4
+			_engine_doppler[free] = 1.0
 	for i in ENGINE_SLOTS:
 		var ev := _engines[i]
 		var sv := _squeals[i]
-		if _engine_car[i] < 0:
+		var car := _engine_car_ref[i]
+		var vis := _engine_vis_ref[i]
+		if _engine_car[i] < 0 or car == null or not is_instance_valid(vis) or not vis.visible \
+				or car.recovered or (car.dnf and absf(car.speed) < 0.1):
+			if _engine_car[i] >= 0:
+				_engine_car[i] = -1
+				_engine_car_ref[i] = null
+				_engine_vis_ref[i] = null
+				_engine_slot_t = 0.0
 			fade(ev, delta)
 			fade(sv, delta)
 			continue
-		var c: Array = wanted[_engine_car[i]]
-		var car: RaceCar = c[1]
-		var pos: Vector3 = c[2].global_position + Vector3.UP * 0.4
+		var pos: Vector3 = vis.global_position + Vector3.UP * 0.4
 		var vel := Vector3.ZERO
-		if delta > 0.0 and pos.distance_to(_engine_last[i]) < 30.0:
+		if delta > 0.0 and pos.distance_squared_to(_engine_last[i]) < 900.0:
 			vel = ((pos - _engine_last[i]) / delta).limit_length(120.0)
 		_engine_last[i] = pos
 		_engine_doppler[i] = lerpf(_engine_doppler[i], doppler(pos, vel, cam_pos, _cam_vel), minf(1.0, delta * 10.0))
@@ -513,28 +663,31 @@ func _update_engines(race: Race, cam_pos: Vector3, delta: float) -> void:
 func _update_crowd(cam_pos: Vector3, delta: float) -> void:
 	if world.track_root != _stands_root:
 		_find_stands()
-	var near: Array = []
-	for i in _stands.size():
-		var dist := _stands[i].distance_to(cam_pos)
-		if dist < HEAR_CROWD:
-			near.append([dist, i])
-	near.sort_custom(func(a, b): return a[0] < b[0])
-	var keep := {}
-	for k in mini(CROWD_SLOTS, near.size()):
-		keep[near[k][1]] = true
-	for j in CROWD_SLOTS:
-		if _crowd_stand[j] >= 0 and not keep.has(_crowd_stand[j]):
-			_crowd_stand[j] = -1
-	for stand in keep:
-		if _crowd_stand.has(stand):
-			continue
-		var free := _crowd_stand.find(-1)
-		if free < 0:
-			break
-		_crowd_stand[free] = stand
-		_crowds[free].gain = 0.0
-		_crowds[free].player.stop() # it starts again somewhere else in the loop, so neighbouring stands don't phase
-		_crowds[free].player.global_position = _stands[stand]
+	_crowd_slot_t -= delta
+	if _crowd_slot_t <= 0.0:
+		_crowd_slot_t = SLOT_INTERVAL
+		var near: Array = []
+		for i in _stands.size():
+			var d2 := _stands[i].distance_squared_to(cam_pos)
+			if d2 < HEAR_CROWD_SQ:
+				near.append([d2, i])
+		near.sort_custom(func(a, b): return a[0] < b[0])
+		var keep := {}
+		for k in mini(CROWD_SLOTS, near.size()):
+			keep[near[k][1]] = true
+		for j in CROWD_SLOTS:
+			if _crowd_stand[j] >= 0 and not keep.has(_crowd_stand[j]):
+				_crowd_stand[j] = -1
+		for stand in keep:
+			if _crowd_stand.has(stand):
+				continue
+			var free := _crowd_stand.find(-1)
+			if free < 0:
+				break
+			_crowd_stand[free] = stand
+			_crowds[free].gain = 0.0
+			_crowds[free].player.stop() # it starts again somewhere else in the loop, so neighbouring stands don't phase
+			_crowds[free].player.global_position = _stands[stand]
 	for j in CROWD_SLOTS:
 		drive(_crowds[j], 1.0 if _crowd_stand[j] >= 0 else 0.0, CROWD_DB, 1.0, delta, 3.0, 3.0)
 
@@ -542,6 +695,7 @@ func _update_crowd(cam_pos: Vector3, delta: float) -> void:
 func _find_stands() -> void:
 	_stands_root = world.track_root
 	_stands = PackedVector3Array()
+	_crowd_slot_t = 0.0
 	if world.track_root == null:
 		return
 	for pattern in ["Grandstand_*", "Stand_*"]:
@@ -590,7 +744,7 @@ func _hear_impacts(race: Race, cam_pos: Vector3) -> void:
 		if not va:
 			continue
 		var pos: Vector3 = va.global_position if not vb else (va.global_position + vb.global_position) * 0.5
-		if pos.distance_to(cam_pos) < HEAR_HIT:
+		if pos.distance_squared_to(cam_pos) < HEAR_HIT_SQ:
 			_shot_at(pos + Vector3.UP * 0.5, sound, db, pitch)
 
 ## The pit crews at work: the player's own (through the Car bus), and any other car's stop near the camera.
@@ -626,7 +780,7 @@ func _pit_sound(car: RaceCar, cam_pos: Vector3, sound: String, pitch: float) -> 
 		_shot_car(sound, db, pitch)
 		return
 	var vis = world.visuals.get(car.id)
-	if vis and vis.global_position.distance_to(cam_pos) < HEAR_PIT:
+	if vis and vis.global_position.distance_squared_to(cam_pos) < HEAR_PIT_SQ:
 		_shot_at(vis.global_position + Vector3.UP * 0.3, sound, db, pitch)
 
 ## The crowd roars as the lights go out, and as the winner and then the player take the flag.
@@ -645,10 +799,11 @@ func _update_cheers(race: Race, cam_pos: Vector3) -> void:
 ## A cheer from the two grandstands nearest the camera, if there are any within earshot.
 func _cheer(cam_pos: Vector3) -> void:
 	var near: Array = []
+	var max_sq := (HEAR_CROWD * 1.5) * (HEAR_CROWD * 1.5)
 	for i in _stands.size():
-		var dist := _stands[i].distance_to(cam_pos)
-		if dist < HEAR_CROWD * 1.5:
-			near.append([dist, i])
+		var d2 := _stands[i].distance_squared_to(cam_pos)
+		if d2 < max_sq:
+			near.append([d2, i])
 	near.sort_custom(func(a, b): return a[0] < b[0])
 	for k in mini(2, near.size()):
 		_shot_at(_stands[near[k][1]], "cheer", CHEER_DB, randf_range(0.94, 1.06))

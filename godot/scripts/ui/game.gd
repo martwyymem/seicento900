@@ -195,6 +195,11 @@ var audio: RaceAudio
 var world_audio: WorldAudio ## everything else the race sounds like (it follows the race on its own)
 var music_player: MusicPlayer ## in-game soundtrack radio & NOW PLAYING HUD toast
 var radio_station := "all" ## persisted radio station key (MusicPlayer.STATIONS)
+var _music_in_menu := false
+var _music_is_paused := false
+var _music_tts_speaking := false
+var _music_state_init := false
+var _music_tts_tick := 0
 
 # 3D World View
 var world_view: Node3D
@@ -238,6 +243,7 @@ var strategy_panel: PanelContainer
 var menu_car_preview: TextureRect
 var menu_car_viewport: SubViewport
 var render_view: TextureRect
+var rear_mirror: RearMirror
 var retro_pipeline: RetroPipeline
 var retro_picker: MenuSelector
 var graphics_retro_mode := 0
@@ -373,6 +379,7 @@ var player_stripes_toggle: CheckButton
 var player_finish_picker: MenuSelector
 var car_class_picker: MenuSelector
 var garage_button: Button ## CAR & PAINT on the set-up page: opens the Garage (car_class_picker and player_color_picker stay, hidden, as the saved state)
+var _active_garage: Garage = null
 var _car_models := {} ## CarCatalog key -> {car_model, tyres, strategy} for every car but the stock one (_models_for)
 var setup_format_row: Control
 var setup_conditions_row: Control
@@ -504,6 +511,7 @@ func _ready() -> void:
 	_apply_layout_safe_zone()
 	Input.joy_connection_changed.connect(_on_joy_connection_changed)
 	_show_home()
+	_sync_rendering()
 	_sync_music_state(true)
 	_fit_3d_views.call_deferred()
 
@@ -563,23 +571,46 @@ func _build_audio() -> void:
 	music_player.auto_start = false
 	add_child(music_player)
 
+## True when the open world is showing a blocking overlay (pre-start setup, big map, story card, results, cutaway).
+func _open_world_overlay_open() -> bool:
+	if open_world == null or not open_world.active:
+		return false
+	return open_world._setup_open() \
+		or (open_world.hud != null and open_world.hud.map_open) \
+		or (open_world.story != null and open_world.story.card != null and open_world.story.card.is_open()) \
+		or not open_world._result.is_empty() \
+		or open_world.cutscene != null
+
 ## Keeps MusicPlayer ducking (menus, pause, co-driver TTS) and mute synced with game state.
 func _sync_music_state(immediate := false) -> void:
 	if not is_instance_valid(music_player):
 		return
 	var in_world := open_world != null and open_world.active
-	var world_overlay := in_world and (open_world._setup_open() or (open_world.hud != null and open_world.hud.map_open))
+	var world_overlay := _open_world_overlay_open()
 	var in_menu := (is_instance_valid(menu_tint) and menu_tint.visible) \
 		or (is_instance_valid(result_panel) and result_panel.visible) \
 		or world_overlay
 	var is_paused := paused or (in_world and open_world.paused)
-	var tts_speaking := DisplayServer.get_name() != "headless" \
-		and DisplayServer.has_feature(DisplayServer.FEATURE_TEXT_TO_SPEECH) \
-		and DisplayServer.tts_is_speaking()
-	music_player.set_ducked(in_menu, "menu")
-	music_player.set_ducked(is_paused, "pause")
-	music_player.set_ducked(tts_speaking, "voice")
-	if is_instance_valid(audio):
+	var force := immediate or not _music_state_init
+	var tts_speaking := _music_tts_speaking
+	if force or _music_tts_tick <= 0:
+		_music_tts_tick = 6
+		tts_speaking = DisplayServer.get_name() != "headless" \
+			and DisplayServer.has_feature(DisplayServer.FEATURE_TEXT_TO_SPEECH) \
+			and DisplayServer.tts_is_speaking()
+	else:
+		_music_tts_tick -= 1
+	if force or in_menu != _music_in_menu:
+		_music_in_menu = in_menu
+		music_player.set_ducked(in_menu, "menu")
+	if force or is_paused != _music_is_paused:
+		_music_is_paused = is_paused
+		music_player.set_ducked(is_paused, "pause")
+	if force or tts_speaking != _music_tts_speaking:
+		_music_tts_speaking = tts_speaking
+		music_player.set_ducked(tts_speaking, "voice")
+	_music_state_init = true
+	if is_instance_valid(audio) and (force or music_player.muted != audio.muted):
 		music_player.set_muted(audio.muted)
 	if immediate:
 		music_player.snap_ducking()
@@ -589,6 +620,8 @@ func _sync_music_state(immediate := false) -> void:
 ## image. The frame-rate cap follows the same states, and drops further while the window is in the background.
 func _sync_rendering() -> void:
 	var covered := menu_tint.visible or (open_world != null and open_world.active)
+	if is_instance_valid(render_view) and render_view.visible == covered:
+		render_view.visible = not covered
 	var still := not covered and race != null and (paused or race.phase == "finished") and not skipping
 	_still_frames = _still_frames + 1 if still else 0
 	var live := not covered and _still_frames <= STILL_FRAMES
@@ -597,9 +630,10 @@ func _sync_rendering() -> void:
 		render_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS if live else SubViewport.UPDATE_DISABLED
 		world_view.process_mode = Node.PROCESS_MODE_INHERIT if live else Node.PROCESS_MODE_DISABLED
 	# the menu's car turntable: its viewport's parent is the always-visible Game, so WHEN_PARENT_VISIBLE drew a full
-	# car scene behind every race and every free-roam frame
+	# car scene behind every race, open-world and garage frame
 	if menu_car_viewport:
-		var showcase := SubViewport.UPDATE_ALWAYS if is_instance_valid(menu_car_preview) and menu_car_preview.is_visible_in_tree() else SubViewport.UPDATE_DISABLED
+		var garage_up := is_instance_valid(_active_garage) and not _active_garage.is_queued_for_deletion()
+		var showcase := SubViewport.UPDATE_ALWAYS if (not garage_up and is_instance_valid(menu_car_preview) and menu_car_preview.is_visible_in_tree()) else SubViewport.UPDATE_DISABLED
 		if menu_car_viewport.render_target_update_mode != showcase:
 			menu_car_viewport.render_target_update_mode = showcase
 	# the front-end pages draw only UI (the 3D view is off behind them), so they run at the player's own limit
@@ -612,8 +646,6 @@ func _sync_rendering() -> void:
 		Engine.max_fps = fps
 
 func _process(delta: float) -> void:
-	if retro_pipeline:
-		retro_pipeline.update_time(delta)
 	_pump_track_prefetch()
 	_pump_track_rush()
 	_sync_rendering()
@@ -622,7 +654,7 @@ func _process(delta: float) -> void:
 		return
 	if not race:
 		# the showroom turntable keeps turning, as on the CMR car screens
-		if is_instance_valid(menu_preview_car) and menu_car_preview.visible:
+		if is_instance_valid(menu_preview_car) and menu_car_preview.visible and not is_instance_valid(_active_garage):
 			menu_preview_car.rotation.y += delta * 0.3
 		return
 	if skipping:
@@ -650,14 +682,13 @@ func _process(delta: float) -> void:
 
 	var steps := 0
 	var tick := _tick()
-	var cap := 40 * race.warp
-	# never let a slow machine fall into a spiral at high warp: there the simulation gets at most
-	# WARP_SIM_SHARE of a frame at the frame-rate limit, so the picture stays smooth and the warp runs
-	# as fast as the machine allows instead of pinning a core
-	var budget := 40000
+	var cap := 12 if race.warp <= 1 else 40 * race.warp
+	# never let a slow machine fall into a spiral: at 1x speed cap at 12 ticks / 16 ms so a stutter frame
+	# doesn't snowball; at high warp keep a generous cap and share the frame with rendering (WARP_SIM_SHARE)
+	var budget := 16000 if race.warp <= 1 else 40000
 	if race.warp > 1:
 		var fps: int = Engine.max_fps if Engine.max_fps > 0 else 60
-		budget = int(WARP_SIM_SHARE * 1e6 / fps)
+		budget = mini(budget, int(WARP_SIM_SHARE * 1e6 / fps))
 	var t0 := Time.get_ticks_usec()
 	while accumulator >= tick and steps < cap and race.phase != "finished":
 		race.step(tick, input)
@@ -665,7 +696,7 @@ func _process(delta: float) -> void:
 			lap_records.tick()
 		accumulator -= tick
 		steps += 1
-		if (steps & 3) == 0 and Time.get_ticks_usec() - t0 > budget:
+		if Time.get_ticks_usec() - t0 > budget:
 			break
 	if steps >= cap or accumulator > tick * 4.0 * race.warp:
 		accumulator = 0.0
@@ -771,6 +802,7 @@ func _poll_gamepad() -> void:
 func _build_viewport() -> void:
 	var viewport := SubViewport.new()
 	viewport.size = Vector2i(1600, 900)
+	viewport.positional_shadow_atlas_size = 0
 	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	render_viewport = viewport
 	_load_graphics_settings()
@@ -796,15 +828,18 @@ func _build_viewport() -> void:
 ## Rear-view mirror and lens flare for races (scripts/ui/rear_mirror.gd, lens_flare.gd).
 func _add_view_fx(vp: SubViewport) -> void:
 	var live := func() -> bool: return race != null and not paused and is_instance_valid(hud) and hud.is_visible_in_tree() and race.phase != "finished"
-	var mirror := RearMirror.new()
-	add_child(mirror)
-	mirror.setup(vp.world_3d, func() -> Node3D:
-		if not live.call() or not is_instance_valid(world_view):
+	rear_mirror = RearMirror.new()
+	add_child(rear_mirror)
+	rear_mirror.setup(vp.world_3d, func() -> Node3D:
+		if not live.call() or not is_instance_valid(world_view) or world_view.overview:
 			return null
-		for v in world_view.visuals.values():
-			if is_instance_valid(v) and v.get("is_player"):
-				return v
-		return null)
+		if world_view.camera_mode in [3, 4, 5] or race.player == null:
+			return null
+		var v: Variant = world_view.visuals.get(race.player.id)
+		return v as Node3D if is_instance_valid(v) else null)
+	rear_mirror.set_quality(graphics_quality)
+	if is_instance_valid(world_view) and world_view.get("world_environment") is Environment:
+		rear_mirror.set_source_environment(world_view.world_environment)
 
 func _viewport_view(viewport: SubViewport) -> TextureRect:
 	var view := TextureRect.new()
@@ -2553,9 +2588,27 @@ func _step_garage_paint(d: int) -> void:
 
 ## Opens the garage on the picked car; choosing there sets the CAR picker and the paint.
 func _open_garage() -> Garage:
+	var was_preview := is_instance_valid(menu_car_preview) and menu_car_preview.visible
+	if was_preview:
+		menu_car_preview.hide()
 	var g := Garage.open_in(self, _picked_car(), player_color_picker.color, _fan_total(),
 		{"number": int(player_number_picker.value), "finish": player_finish_picker.selected, "stripes": player_stripes_toggle.button_pressed})
+	g.set_quality(graphics_quality)
+	_active_garage = g
+	if open_world != null and open_world.has_method("set_garage_open"):
+		open_world.set_garage_open(true)
+	_sync_rendering()
+	var restore := func() -> void:
+		if _active_garage == g:
+			_active_garage = null
+		if was_preview and is_instance_valid(menu_car_preview) and active_menu_page in ["setup", "car", "repair"] and not race and not (open_world != null and open_world.active):
+			menu_car_preview.show()
+		if open_world != null and open_world.has_method("set_garage_open"):
+			open_world.set_garage_open(false)
+		if is_inside_tree():
+			_sync_rendering()
 	g.chosen.connect(func(key: String, col: Color) -> void:
+		restore.call()
 		car_class_picker.select(CarCatalog.index_of(key))
 		_on_car_class_selected(car_class_picker.selected)
 		if CarCatalog.livery(key).is_empty():
@@ -2564,8 +2617,12 @@ func _open_garage() -> Garage:
 		if is_instance_valid(garage_button):
 			garage_button.grab_focus())
 	g.closed.connect(func() -> void:
+		restore.call()
 		if is_instance_valid(garage_button):
 			garage_button.grab_focus())
+	g.tree_exited.connect(func() -> void:
+		if _active_garage == g:
+			restore.call())
 	return g
 
 ## The car model and strategist a race runs on: the catalogue car's (CarCatalog key, made once), else the stock Seicento.
@@ -2766,7 +2823,8 @@ func _build_menu_car_preview() -> void:
 	viewport.size = Vector2i(920, 650)
 	viewport.world_3d = World3D.new()
 	viewport.transparent_bg = true
-	viewport.msaa_3d = Viewport.MSAA_2X
+	viewport.positional_shadow_atlas_size = 0
+	viewport.msaa_3d = _preview_msaa(graphics_quality)
 	viewport.render_target_update_mode = SubViewport.UPDATE_WHEN_PARENT_VISIBLE
 	menu_car_viewport = viewport
 	add_child(viewport)
@@ -3836,6 +3894,7 @@ func _apply_upscaling() -> void:
 		upscale_preset_picker.disabled = graphics_upscaler == 0
 		sharpening_picker.disabled = mode not in [Viewport.SCALING_3D_MODE_FSR, Viewport.SCALING_3D_MODE_FSR2]
 	_apply_antialiasing()
+	_sync_open_world_viewport()
 
 func _on_display_mode_selected(index: int) -> void:
 	graphics_display_mode = index
@@ -3995,6 +4054,22 @@ func _on_antialiasing_selected(index: int) -> void:
 static func _compat_renderer() -> bool:
 	return RenderingServer.get_current_rendering_method() == "gl_compatibility"
 
+static func _preview_msaa(q: int) -> Viewport.MSAA:
+	return Viewport.MSAA_DISABLED if q <= 0 else (Viewport.MSAA_4X if q >= 3 else Viewport.MSAA_2X)
+
+func _sync_open_world_viewport() -> void:
+	if open_world == null or not is_instance_valid(render_viewport):
+		return
+	if open_world.has_method("sync_viewport"):
+		open_world.sync_viewport(render_viewport)
+	elif is_instance_valid(open_world.viewport):
+		open_world.viewport.msaa_3d = render_viewport.msaa_3d
+		open_world.viewport.screen_space_aa = render_viewport.screen_space_aa
+		open_world.viewport.use_taa = render_viewport.use_taa
+		open_world.viewport.scaling_3d_mode = render_viewport.scaling_3d_mode
+		open_world.viewport.scaling_3d_scale = render_viewport.scaling_3d_scale
+		open_world.viewport.fsr_sharpness = render_viewport.fsr_sharpness
+
 func _apply_antialiasing() -> void:
 	if not is_instance_valid(render_viewport):
 		return
@@ -4005,11 +4080,12 @@ func _apply_antialiasing() -> void:
 		antialiasing_picker.disabled = temporal or compat
 	if temporal or compat:
 		render_viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
-		return
-	match graphics_antialiasing:
-		0: render_viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_SMAA
-		1: render_viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
-		_: render_viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
+	else:
+		match graphics_antialiasing:
+			0: render_viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_SMAA
+			1: render_viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
+			_: render_viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
+	_sync_open_world_viewport()
 
 func _on_reflections_selected(index: int) -> void:
 	graphics_reflections = index
@@ -4027,19 +4103,51 @@ func _on_shadows_toggled(enabled: bool) -> void:
 	_save_graphics_settings()
 
 func _apply_world_graphics_settings() -> void:
-	if not is_instance_valid(world_view):
-		return
-	var environment := world_view.get("world_environment") as Environment
-	if environment:
-		environment.ssao_enabled = graphics_ssao
-		environment.glow_enabled = GfxFx.bloom
-		environment.ssr_enabled = graphics_reflections == 1 and not _compat_renderer() # SSR is Forward+ only
-	var ray_tracing := world_view.get("ray_tracing") as RayTracing
-	if ray_tracing:
-		ray_tracing.enabled = graphics_reflections == 2
-	var sun := world_view.get("sun") as DirectionalLight3D
-	if sun:
-		sun.shadow_enabled = graphics_shadows
+	RenderingServer.environment_glow_set_use_bicubic_upscale(graphics_quality >= 2)
+	if graphics_quality <= 1:
+		RenderingServer.environment_set_ssao_quality(RenderingServer.ENV_SSAO_QUALITY_LOW, true, 0.5, 1, 30.0, 120.0)
+		RenderingServer.environment_set_ssil_quality(RenderingServer.ENV_SSIL_QUALITY_LOW, true, 0.5, 2, 30.0, 120.0)
+	elif graphics_quality == 2:
+		RenderingServer.environment_set_ssao_quality(RenderingServer.ENV_SSAO_QUALITY_MEDIUM, true, 0.5, 2, 45.0, 200.0)
+		RenderingServer.environment_set_ssil_quality(RenderingServer.ENV_SSIL_QUALITY_MEDIUM, true, 0.5, 3, 45.0, 200.0)
+	else:
+		RenderingServer.environment_set_ssao_quality(RenderingServer.ENV_SSAO_QUALITY_HIGH, true, 0.5, 2, 50.0, 300.0)
+		RenderingServer.environment_set_ssil_quality(RenderingServer.ENV_SSIL_QUALITY_HIGH, true, 0.5, 4, 50.0, 300.0)
+	RenderingServer.environment_set_ssr_roughness_quality([
+		RenderingServer.ENV_SSR_ROUGHNESS_QUALITY_DISABLED,
+		RenderingServer.ENV_SSR_ROUGHNESS_QUALITY_LOW,
+		RenderingServer.ENV_SSR_ROUGHNESS_QUALITY_MEDIUM,
+		RenderingServer.ENV_SSR_ROUGHNESS_QUALITY_HIGH,
+	][clampi(graphics_quality, 0, 3)])
+	if is_instance_valid(menu_car_viewport):
+		menu_car_viewport.msaa_3d = _preview_msaa(graphics_quality)
+	if is_instance_valid(_active_garage):
+		_active_garage.set_quality(graphics_quality)
+	var environment: Environment = null
+	if is_instance_valid(world_view):
+		environment = world_view.get("world_environment") as Environment
+		if environment:
+			environment.ssao_enabled = graphics_ssao
+			environment.glow_enabled = GfxFx.bloom
+			environment.ssr_enabled = graphics_reflections == 1 and not _compat_renderer() # SSR is Forward+ only
+		var ray_tracing := world_view.get("ray_tracing") as RayTracing
+		if ray_tracing:
+			ray_tracing.enabled = graphics_reflections == 2
+		var sun := world_view.get("sun") as DirectionalLight3D
+		if sun:
+			sun.shadow_enabled = graphics_shadows
+	if is_instance_valid(rear_mirror):
+		rear_mirror.set_quality(graphics_quality)
+		if environment:
+			rear_mirror.set_source_environment(environment)
+	if open_world != null:
+		open_world.apply_graphics(graphics_quality, graphics_ssao, graphics_reflections)
+		if open_world.has_method("set_shadows"):
+			open_world.set_shadows(graphics_shadows)
+		elif is_instance_valid(open_world.sun):
+			open_world.sun.shadow_enabled = graphics_shadows
+		if is_instance_valid(open_world.env):
+			open_world.env.glow_enabled = GfxFx.bloom
 
 func _load_graphics_settings() -> void:
 	var config := ConfigFile.new()
@@ -4128,8 +4236,6 @@ func _on_preset_selected(index: int) -> void:
 		world_view.apply_graphics(graphics_quality)
 	_apply_upscaling()
 	_apply_world_graphics_settings()
-	if open_world != null:
-		open_world.apply_graphics(graphics_quality, graphics_ssao, graphics_reflections)
 	_save_graphics_settings()
 
 ## Sets every setting a preset covers (no UI, nothing applied).
@@ -4660,8 +4766,8 @@ func _pump_track_prefetch() -> void:
 			_prefetch_queue.append([k, "track"])
 		for k in order:
 			_prefetch_queue.append([k, "cal"])
-	if race or _starting:
-		return # no background work while a race runs
+	if race or _starting or (open_world != null and (open_world.active or open_world.building)):
+		return # no background work while a race or open world runs
 	while not _prefetch_queue.is_empty():
 		var job: Array = _prefetch_queue.pop_front()
 		var cached: Track = Race._track_cache.get(job[0])
@@ -4742,7 +4848,7 @@ func _pump_track_rush() -> void:
 			_update_menu_car_summary()
 			_queue_strategy_refresh(false)
 		return
-	if race or _starting:
+	if race or _starting or (open_world != null and (open_world.active or open_world.building)):
 		return
 	if _prefetch_task != -1 and _prefetch_job == [key, "track"]:
 		return # the background worker is on it already
@@ -4800,10 +4906,12 @@ func _exit_tree() -> void:
 		music_player.stop_and_release()
 
 func _notification(what: int) -> void:
-	# keep what the bots learned if the window is closed mid-race
+	# keep what the bots learned and any free-roam progress if the window is closed mid-session
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_commit_brain()
 		_save_race_settings()
+		if open_world and open_world.active:
+			open_world._save()
 	# leaving the window stops the race and drops the frame rate instead of burning battery unseen
 	elif what == NOTIFICATION_APPLICATION_FOCUS_OUT:
 		_app_focused = false
@@ -4901,6 +5009,8 @@ func _build_race_settings(quali_run := false) -> RaceSettings:
 		settings.finish = car_livery.finish
 	settings.ai_learning = "off" if ai_learning_picker.selected == 1 else "on"
 	settings.bot_physics = ["on", "off", "near"][bot_physics_picker.selected]
+	if settings.bot_physics == "on" and graphics_quality <= 1:
+		settings.bot_physics = "near"
 	settings.grid = ["pole", "middle", "back", "random"][grid_picker.selected]
 	settings.mandatory_stop = mandatory_stop_toggle.button_pressed
 	settings.two_compounds = two_compounds_toggle.button_pressed
@@ -5028,6 +5138,7 @@ func _set_up_race() -> void:
 	hud.records = lap_records
 	status_label.text = ""
 	loading_screen.hide()
+	_sync_rendering()
 
 	if is_instance_valid(audio):
 		audio.beep(880.0, 3)
@@ -5155,6 +5266,18 @@ func _show_results() -> void:
 		c_box.add_child(_label(fan_line, 13, CmrStyle.AMBER))
 		if c_res.get("tightened", false):
 			c_box.add_child(_label("Won by %.1f s: the field will be tighter from now on." % float(c_res.margin), 13, CmrStyle.ORANGE_SOFT))
+		if not OpenWorld.available():
+			var beats := fallback_story_beats(CampaignData.load_progress(), _fan_total())
+			if not beats.is_empty():
+				Story.mark_seen(beats)
+				for key in beats:
+					for ln in Story.lines(key):
+						var sp := String(ln[0])
+						var who := String(Story.character(sp).get("name", ""))
+						var txt := ("%s: %s" % [who, String(ln[1])]) if who != "" else String(ln[1])
+						var sl := _label(txt, 13, Story.color_of(sp))
+						sl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+						c_box.add_child(sl)
 	_add_record_note(col, race)
 	if race.brain:
 		var learned := race.brain.progress().filter(func(x): return x.gain > 0.05)
@@ -5305,6 +5428,14 @@ static func campaign_result_actions(cleared: bool, last: bool, world: bool) -> A
 		return []
 	var again := "RETRY STAGE" if not cleared else ("RACE THE FINALE AGAIN" if last else "RACE AGAIN")
 	return [["BACK TO BRZESZCZE ▸", "world"], [again, "retry"], ["STAGE LIST", "menu"]]
+
+## Non-open-world fallback (when brzeszcze.json is absent): unseen non-radio story beats earned so far.
+static func fallback_story_beats(prog: Dictionary, fans: int) -> Array[String]:
+	var out: Array[String] = []
+	for k in Story.pending(prog, fans, false):
+		if not Story.is_radio(k):
+			out.append(k)
+	return out
 
 ## This round's saved qualifying ({round, grid, pos, rows, simulated}), or {} when it hasn't been run.
 func _round_quali() -> Dictionary:
@@ -5676,10 +5807,16 @@ func _enter_open_world(spawn) -> void:
 		"audio": audio,
 		"quality": graphics_quality,
 		"ssao": graphics_ssao,
+		"shadows": graphics_shadows,
 		"reflections": graphics_reflections,
 		"render_size": _render_resolution,
 		"hints": control_hints,
 	})
+	if open_world != null:
+		if open_world.has_method("set_shadows"):
+			open_world.set_shadows(graphics_shadows)
+		elif is_instance_valid(open_world.sun):
+			open_world.sun.shadow_enabled = graphics_shadows
 
 ## Pays a campaign result's fans into the open-world progress (live if the world is loaded, else the save) and
 ## returns the line the results show: the fans and the level they brought.
@@ -6378,25 +6515,12 @@ func _difficulty_focus_items() -> Array[Control]:
 func _on_difficulty_changed(key: String) -> void:
 	if _profile_syncing:
 		return
-	var p := DifficultyProfile.current.duplicate()
 	var c: Control = difficulty_controls[key]
-	match key:
-		"step":
-			p.step = (c as MenuSelector).selected
-		"preset":
-			var i := (c as MenuSelector).selected
-			if i < 0 or i >= DifficultyProfile.PRESET_KEYS.size():
-				_sync_difficulty_page() # Custom is what a changed aid makes, not something to pick
-				return
-			p = DifficultyProfile.with_preset(p, DifficultyProfile.PRESET_KEYS[i])
-		"shifting":
-			p.shifting = "manual" if (c as MenuSelector).selected == 1 else "auto"
-		"line":
-			p.line = DifficultyProfile.LINE_MODES[clampi((c as MenuSelector).selected, 0, 2)]
-		"damage":
-			p.damage = DifficultyProfile.DAMAGE_MODES[clampi((c as MenuSelector).selected, 0, 3)]
-		_:
-			p[key] = (c as CheckButton).button_pressed
+	var val: Variant = (c as MenuSelector).selected if c is MenuSelector else (c as CheckButton).button_pressed
+	var p := DifficultyProfile.apply_control(DifficultyProfile.current, key, val)
+	if p.is_empty():
+		_sync_difficulty_page() # Custom is what a changed aid makes, not something to pick
+		return
 	_set_profile(p)
 
 ## Makes p the player's profile: saved, shown, and the set-up page's pickers moved to it.
@@ -6411,16 +6535,12 @@ func _sync_difficulty_page() -> void:
 		return
 	var p := DifficultyProfile.current
 	_profile_syncing = true
-	(difficulty_controls.step as MenuSelector).select(int(p.step))
-	(difficulty_controls.preset as MenuSelector).select(DifficultyProfile.preset_index(p))
-	(difficulty_controls.shifting as MenuSelector).select(1 if String(p.shifting) == "manual" else 0)
-	(difficulty_controls.line as MenuSelector).select(maxi(DifficultyProfile.LINE_MODES.find(String(p.line)), 0))
-	(difficulty_controls.damage as MenuSelector).select(maxi(DifficultyProfile.DAMAGE_MODES.find(String(p.damage)), 0))
+	for key in ["step", "preset", "shifting", "line", "damage"]:
+		(difficulty_controls[key] as MenuSelector).select(DifficultyProfile.control_index(p, key))
 	for k in DifficultyProfile.AID_KEYS + ["fuel", "wear", "recover"]:
 		(difficulty_controls[k] as CheckButton).set_pressed_no_signal(bool(p[k]))
 	_profile_syncing = false
-	var m := DifficultyProfile.fan_multiplier(p)
-	difficulty_fans_label.text = "×%.2f  %s" % [m, DifficultyProfile.fan_text(p).to_upper()]
+	difficulty_fans_label.text = DifficultyProfile.fan_badge(p)
 	var q := DifficultyProfile.resolve("medium", int(p.step))
 	var quick := String(q.difficulty).capitalize()
 	if float(q.level) < 0.0:
@@ -6628,11 +6748,9 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		if _is_text_input_focused():
 			return # Backspace in a text field the field did not need (nothing left to delete) must not leave the page
 		if open_world != null and open_world.active:
-			if not open_world.paused and not open_world._setup_open() \
-					and not (open_world.hud != null and open_world.hud.map_open) \
-					and open_world.cutscene == null \
+			if not open_world.paused and not _open_world_overlay_open() \
 					and not event.ctrl_pressed and not event.meta_pressed and not event.alt_pressed \
-					and (event.physical_keycode == KEY_N or event.keycode == KEY_N):
+					and _is_radio_key(event):
 				_handle_radio_key(event.shift_pressed)
 				get_viewport().set_input_as_handled()
 			return
@@ -6691,7 +6809,7 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		return
 	if skipping or race.phase == "finished":
 		return
-	if (event.physical_keycode == KEY_N or event.keycode == KEY_N) and not _is_text_input_focused() \
+	if _is_radio_key(event) and not _is_text_input_focused() \
 			and not event.ctrl_pressed and not event.meta_pressed and not event.alt_pressed:
 		_handle_radio_key(event.shift_pressed)
 		get_viewport().set_input_as_handled()
@@ -6801,6 +6919,9 @@ func _is_text_input_focused() -> bool:
 		return (owner as LineEdit).is_editing()
 	return owner is TextEdit
 
+static func _is_radio_key(event: InputEventKey) -> bool:
+	return event.physical_keycode == KEY_N or (event.physical_keycode == KEY_NONE and event.keycode == KEY_N)
+
 func _handle_radio_key(cycle_station_mode: bool) -> void:
 	if not is_instance_valid(music_player):
 		return
@@ -6876,10 +6997,7 @@ func _field_label(parent: Control, text: String) -> void:
 	parent.add_child(l)
 
 func _menu_rule(parent: Control) -> void:
-	var line := ColorRect.new()
-	line.color = Color(HudLayout.neon_primary(), 0.55)
-	line.custom_minimum_size.y = 2
-	parent.add_child(line)
+	parent.add_child(CmrStyle.make_rule(HudLayout.neon_primary(), 0.55, 2.0))
 
 ## step is set before the value: a Range snaps its value to min + k·step, so 2 with min 0.5 and the
 ## default step of 1 would become 2.5.

@@ -34,6 +34,30 @@ const DRIFT_ASSIST_ABS := 0.35
 const TOW_MAX := 0.35 ## drag lost in a full slipstream, right behind a car at speed
 const RAIL_LOAD_NORM := 0.66 ## mean of 0.45 + 1.1u² over a lap, so a bot's average wear stays at the nominal figure
 
+## Zero-alloc scratch structs returned by side_room(), traffic(), targets().
+class SideOut:
+	var lo := -INF
+	var hi := INF
+	var squeeze_v := NAN
+
+class TrafOut:
+	var vT := 0.0
+	var dT := 0.0
+	var drag := 1.0
+	var has_room := false
+	var room := Vector2(-INF, INF)
+	var urgent := false
+
+class TgtOut:
+	var vT := 0.0
+	var dT := 0.0
+	var drag := 1.0
+	var K := 0.0
+	var err = null
+	var rl := 0.0
+	var room := Vector2(-INF, INF)
+	var urgent := false
+
 ## Player controls for one tick.
 class PlayerInput:
 	var throttle := 0.0
@@ -173,9 +197,11 @@ var weather: Weather
 var plan_wet_start := 0.0
 var cars: Array[RaceCar] = []
 var order: Array[RaceCar] = []
-var _order_idx := {} ## car -> its fixed index in `cars`, used to break order_key ties
-var _order_key_cache := {} ## car -> order_key, recomputed once per tick and reused during the sort
 var _collide_live: Array[RaceCar] = [] ## scratch for collide(), reused every tick
+var _sat_axes := PackedFloat64Array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ## scratch for sat()
+var _side_out := SideOut.new()
+var _traf_out := TrafOut.new()
+var _tgt_out := TgtOut.new()
 var _contact_r2 := 16.0 ## collide(): centres further apart than this (m²) can't touch (4 m, or two of the field's longest cars)
 ## traffic() looks only at the cars near the one it drives: _ring holds every car sorted by where it was at
 ## the start of the tick (an insertion sort, as the order barely changes from tick to tick), and the search
@@ -244,6 +270,13 @@ var aid_brake := true
 var _ctl := Physics.Controls.new()
 var _uturn_ctl := Physics.Controls.new()
 var _surf_car: RaceCar
+var _surf_nx := 0.0
+var _surf_ny := 0.0
+var _surf_hw := 0.0
+var _surf_s_wrap := 0.0
+var _surf_in_cobbles := false
+var _surf_loose_kind := 0
+var _surf_pit_ok := false
 var _surface_fn: Callable
 ## Physics surface of the road itself: SURF_TRACK, or SURF_GRAVEL_ROAD on a gravel rally stage (the tyres meet
 ## the loose surface in the physics; plan_grip carries it into the drivers' judgement).
@@ -344,7 +377,7 @@ func _init(settings: RaceSettings, player_plan = null, seed_ := -1, models := {}
 		drift.tiers = Array(settings.drift_tiers)
 	order = cars.duplicate()
 	for i in cars.size():
-		_order_idx[cars[i]] = i
+		cars[i]._order_idx = i
 	for c in cars:
 		var cs := c.class_model.spec
 		_contact_r2 = maxf(_contact_r2, cs.length * cs.length + cs.width * cs.width) # (2 half-diagonals)²
@@ -719,6 +752,8 @@ func step(dt: float, input: PlayerInput) -> void:
 			log_event("Rain has stopped — the track will dry", "info")
 
 	_sort_ring(dt)
+	if rc:
+		rc.begin_tick()
 	for car in cars:
 		car.px = car.x
 		car.py = car.y
@@ -728,9 +763,9 @@ func step(dt: float, input: PlayerInput) -> void:
 		if car.dnf:
 			continue
 		if external_player and car.is_player:
-			var pr := track.project(car.x, car.y, car.s)
-			car.s = pr[0]
-			car.d = pr[1]
+			track.project_into(car.x, car.y, car.s)
+			car.s = track.proj_s
+			car.d = track.proj_d
 			if not _ring_stale and absf(track.rel(car.s - _ring_s[car.ring_i])) > _ring_slack:
 				_ring_stale = true
 			continue
@@ -760,6 +795,7 @@ func step(dt: float, input: PlayerInput) -> void:
 		_mission_rules(dt)
 	if rc:
 		rc.step(dt)
+		rc.end_tick()
 	if stage:
 		stage.tick(dt, input)
 	elif tt:
@@ -769,11 +805,17 @@ func step(dt: float, input: PlayerInput) -> void:
 	rubber_band(dt)
 
 	if winner and phase == "racing":
-		var waiting := cars.filter(func(c): return not c.finished and not c.dnf)
+		var any_waiting := false
+		for c in cars:
+			if not c.finished and not c.dnf:
+				any_waiting = true
+				break
 		var cap := maxf(240.0, cal.T0 * 1.6)
-		if not waiting.size() or race_time - winner.finish_time > cap:
-			for c in waiting:
-				finish(c, true)
+		if not any_waiting or race_time - winner.finish_time > cap:
+			if any_waiting:
+				for c in cars:
+					if not c.finished and not c.dnf:
+						finish(c, true)
 			phase = "finished"
 			if brain:
 				brain.commit(true)
@@ -1098,6 +1140,8 @@ func finish(car: RaceCar, still_running := false) -> void:
 				dry += 1
 		if dry < 2:
 			car.penalties.append(["Used only one tyre compound", penalty_time])
+	if car.is_player and not still_running and rc != null:
+		rc.settle_player_finish()
 	car.penalty = 0.0
 	for p in car.penalties:
 		car.penalty += p[1]
@@ -1507,7 +1551,7 @@ func park_spot(car: RaceCar) -> Vector2:
 		return Vector2(stop_at - float(k) * PARK_GAP, 0.0)
 	return Vector2(stop_at - float(k / 2) * PARK_GAP, side * (1.0 if k % 2 == 0 else -1.0))
 
-func traffic(car: RaceCar, vT: float, rl: float, dt: float) -> Dictionary:
+func traffic(car: RaceCar, vT: float, rl: float, dt: float) -> TrafOut:
 	var tr := track
 	var lim := tr.half_at(car.s) - 1.0
 	if pass_wall > 0.0: # (a lane too narrow for two: pass on its verge, this far inside the wall)
@@ -1528,7 +1572,7 @@ func traffic(car: RaceCar, vT: float, rl: float, dt: float) -> Dictionary:
 		if o == car or not absf(o.d - cd) < 2.0 or o.dnf or o.finished:
 			continue
 		var g := fmod(fmod(o.s - cs + hL, L) + L, L) - hL
-		if not (g > 0.0 and g < 45.0 and (g < ahead_gap or (g == ahead_gap and _order_idx[o] < _order_idx[ahead]))):
+		if not (g > 0.0 and g < 45.0 and (g < ahead_gap or (g == ahead_gap and o._order_idx < ahead._order_idx))):
 			continue
 		if o.mode == "pit" and tr.pit_blend(o.s) > 0.4:
 			continue
@@ -1536,11 +1580,24 @@ func traffic(car: RaceCar, vT: float, rl: float, dt: float) -> Dictionary:
 		ahead_gap = g
 	var side := side_room(car, near)
 	if not ahead:
+		var repassing := rc != null and rc.may_repass_player(car)
+		if rc != null and (rc.no_pass(car) or rc.hold_behind_player(car)) and not repassing:
+			car.overtake_t = 0.0
 		if car.overtake_t > 0.0:
 			car.overtake_t -= dt
+			if repassing and player:
+				var gp := tr.rel(player.s - car.s)
+				if gp > -4.0 and gp < 20.0:
+					car.overtake_t = maxf(car.overtake_t, 0.6)
 		if s.draft:
 			drag = tow_drag(car, 0.0, dt)
-		var t := {"vT": vT, "dT": car.overtake_d if car.overtake_t > 0.0 else rl, "drag": drag}
+		var t := _traf_out
+		t.vT = vT
+		t.dT = car.overtake_d if car.overtake_t > 0.0 else rl
+		t.drag = drag
+		t.has_room = false
+		t.room = Vector2(-INF, INF)
+		t.urgent = false
 		if rc and any_stranded:
 			t = avoid_wrecks(car, t)
 		return apply_side_room(car, t, side)
@@ -1551,12 +1608,15 @@ func traffic(car: RaceCar, vT: float, rl: float, dt: float) -> Dictionary:
 	elif ahead_gap < 30.0 and absf(lat0) < 1.3:
 		drag = 1.0 - 0.3 * (1.0 - ahead_gap / 30.0)
 	var wants_by := vT > ahead_v + 0.4 or car.v > ahead_v + 0.6
-	# under yellow flags or the safety car only a stricken car may be passed
-	var no_pass := rc != null and rc.no_pass(car) and not ahead.stranded
+	# under yellow flags or the safety car only a stricken car (or a player giving this bot its place back) may be passed
+	var repass := rc != null and (ahead.is_player or rc._between_owed_and_player(car, ahead)) and rc.may_repass_player(car)
+	var no_pass := rc != null and not rc.can_pass(car, ahead)
+	if repass and ahead_v < vT + 0.5:
+		wants_by = true
 	if no_pass:
 		wants_by = false
 		car.overtake_t = 0.0
-	if wants_by and ahead_gap < 24.0 and car.overtake_t <= 0.0:
+	if wants_by and ahead_gap < (30.0 if repass else 24.0) and (car.overtake_t <= 0.0 or (repass and absf(car.overtake_d - ahead.d) < 1.8)):
 		var sides := []
 		for d in [ahead.d - 2.4, ahead.d + 2.4]:
 			if absf(d) > lim:
@@ -1568,9 +1628,36 @@ func traffic(car: RaceCar, vT: float, rl: float, dt: float) -> Dictionary:
 					break
 			if not blocked:
 				sides.append(d)
-		if sides.size() == 2 and absf(sides[1] - rl) < absf(sides[0] - rl):
-			sides.reverse()
-		if sides.size():
+		if repass and sides.is_empty():
+			var o_w := ahead.class_model.spec.width if ahead.class_model and ahead.class_model.spec else spec.width
+			var c_w := car.class_model.spec.width if car.class_model and car.class_model.spec else spec.width
+			var tight := (c_w + o_w) * 0.5 + 0.55
+			var fallback: Array = []
+			for d in [ahead.d - tight, ahead.d + tight]:
+				if absf(d) <= lim + 0.4:
+					var cand := clampf(d, -lim, lim)
+					var blocked := false
+					for c in near:
+						if c != car and c != ahead and not c.finished and not c.recovered and c.mode != "pit" and absf(c.d - cand) < 2.0 and absf(tr.rel(c.s - car.s) - 3.0) < 11.0:
+							blocked = true
+							break
+					if not blocked:
+						sides.append(cand)
+					else:
+						fallback.append(cand)
+			if sides.is_empty():
+				sides = fallback
+		if sides.size() == 2:
+			var clear0 := absf(float(sides[0]) - ahead.d)
+			var clear1 := absf(float(sides[1]) - ahead.d)
+			if repass and absf(clear1 - clear0) > 0.05:
+				if clear1 > clear0:
+					sides.reverse()
+			else:
+				var pref := car.d if repass else rl
+				if absf(sides[1] - pref) < absf(sides[0] - pref):
+					sides.reverse()
+		if sides.size() and (car.overtake_t <= 0.0 or absf(float(sides[0]) - ahead.d) > absf(car.overtake_d - ahead.d) + 0.1):
 			car.overtake_d = sides[0]
 			car.overtake_t = 3.5
 			car.overtake_t0 += 1
@@ -1582,14 +1669,20 @@ func traffic(car: RaceCar, vT: float, rl: float, dt: float) -> Dictionary:
 		vT = minf(vT, ahead_v + maxf(0.0, ahead_gap - 6.0) * 0.7)
 		if ahead_gap < 5.0:
 			vT = minf(vT, ahead_v - 0.6)
-	var tf := {"vT": vT, "dT": dT, "drag": drag}
+	var tf := _traf_out
+	tf.vT = vT
+	tf.dT = dT
+	tf.drag = drag
+	tf.has_room = false
+	tf.room = Vector2(-INF, INF)
+	tf.urgent = false
 	if rc and any_stranded:
 		tf = avoid_wrecks(car, tf)
 	return apply_side_room(car, tf, side)
 
 ## Steer round cars lying on the track (wrecks, beached cars): pick the side with room, slow down to
 ## get past, and stop if there's no way through.
-func avoid_wrecks(car: RaceCar, t: Dictionary) -> Dictionary:
+func avoid_wrecks(car: RaceCar, t: TrafOut) -> TrafOut:
 	var tr := track
 	var lim := tr.half_at(car.s) - 1.0
 	for o in cars:
@@ -1625,7 +1718,7 @@ func avoid_wrecks(car: RaceCar, t: Dictionary) -> Dictionary:
 
 ## Lateral space left by cars running alongside: {lo, hi} offsets this car may steer to without
 ## leaning on anyone, plus the speed of whoever is squeezing it (squeeze_v, NAN if nobody).
-func side_room(car: RaceCar, near: Array[RaceCar]) -> Dictionary:
+func side_room(car: RaceCar, near: Array[RaceCar]) -> SideOut:
 	var tr := track
 	var gap_min := spec.width + 0.55
 	var lo := -INF
@@ -1643,7 +1736,10 @@ func side_room(car: RaceCar, near: Array[RaceCar]) -> Dictionary:
 		if absf(g) > reach or (o.dnf and not o.stranded) or o.finished or o.mode == "pit":
 			continue
 		var lat := o.d - car.d
-		var gm := gap_min + (brain.margin(o) if brain else 0.0)
+		var extra_m := 0.0
+		if brain and not (o.is_player and rc != null and rc.may_repass_player(car)):
+			extra_m = brain.margin(o)
+		var gm := gap_min + extra_m
 		if absf(lat) > gm + 1.2:
 			continue
 		if lat >= 0.0:
@@ -1653,9 +1749,13 @@ func side_room(car: RaceCar, near: Array[RaceCar]) -> Dictionary:
 		var ov := sqrt(o.vx * o.vx + o.vy * o.vy) if o.control == "free" else o.v
 		if g > -0.5:
 			squeeze_v = ov if is_nan(squeeze_v) else minf(squeeze_v, ov)
-	return {"lo": lo, "hi": hi, "squeeze_v": squeeze_v}
+	var out := _side_out
+	out.lo = lo
+	out.hi = hi
+	out.squeeze_v = squeeze_v
+	return out
 
-func apply_side_room(car: RaceCar, t: Dictionary, side: Dictionary) -> Dictionary:
+func apply_side_room(car: RaceCar, t: TrafOut, side: SideOut) -> TrafOut:
 	if brain and car.brain:
 		t = brain.adjust(car, t, track.half_at(car.s) - 1.0)
 	if side.lo == -INF and side.hi == INF:
@@ -1666,6 +1766,7 @@ func apply_side_room(car: RaceCar, t: Dictionary, side: Dictionary) -> Dictionar
 	if lo <= hi:
 		t.dT = clampf(t.dT, lo, hi)
 		t.room = Vector2(lo, hi)
+		t.has_room = true
 	else:
 		# no room alongside: stay in the middle of the gap and drop back rather than lean on anyone
 		t.dT = clampf((side.lo + side.hi) / 2.0, -lim, lim)
@@ -1757,7 +1858,7 @@ func pit_lateral(car: RaceCar, rl: float) -> float:
 
 ## What a racing car wants right now: speed, lateral position and slipstream, from its pace, the
 ## car ahead and anyone alongside. Shared by bots on rails and bots driving the full physics.
-func targets(car: RaceCar, dt: float, mu: float, is_phys: bool) -> Dictionary:
+func targets(car: RaceCar, dt: float, mu: float, is_phys: bool) -> TgtOut:
 	var tr := track
 	var rl := tr.sample(tr.RLD, car.s)
 	var br: Brain = brain if brain and car.brain else null
@@ -1792,13 +1893,23 @@ func targets(car: RaceCar, dt: float, mu: float, is_phys: bool) -> Dictionary:
 		vT = t.vT
 		dT = t.dT
 		drag = t.drag
-		room = t.get("room", room)
-		urgent = t.get("urgent", false)
+		if t.has_room:
+			room = t.room
+		urgent = t.urgent
 	if phase != "racing" or race_time < car.reaction:
 		vT = 0.0
 	if br:
 		br.rail_step(car, dt, hindered)
-	return {"vT": vT, "dT": dT, "drag": drag, "K": K, "err": car.err, "rl": rl, "room": room, "urgent": urgent}
+	var out := _tgt_out
+	out.vT = vT
+	out.dT = dT
+	out.drag = drag
+	out.K = K
+	out.err = car.err
+	out.rl = rl
+	out.room = room
+	out.urgent = urgent
+	return out
 
 func step_rail(car: RaceCar, dt: float) -> void:
 	var tr := track
@@ -1880,9 +1991,9 @@ func step_rail(car: RaceCar, dt: float) -> void:
 		var lim := tr.half_at(car.s) + tr.cfg.runoff - 1.0
 		car.d = clampf(car.d, -lim, lim)
 	move_s(car, car.v * dt * tr.s_rate(car.s, car.d))
-	var q := tr.pos(car.s, car.d)
-	car.x = q[0]
-	car.y = q[1]
+	tr.pos_into(car.s, car.d)
+	car.x = tr.pos_x
+	car.y = tr.pos_y
 	car.heading = tr.heading(car.s) + atan2(dd, maxf(3.0, car.v))
 	car.vx = cos(car.heading) * car.v
 	car.vy = sin(car.heading) * car.v
@@ -1947,16 +2058,32 @@ func in_cobbles(s: float) -> bool:
 	return false
 
 func surface_at(car: RaceCar, x: float, y: float) -> int:
-	var tr := track
-	var d := car.d + (x - car.x) * tr.sample(tr.NX, car.s) + (y - car.y) * tr.sample(tr.NY, car.s)
-	var ad := absf(d)
 	if car.is_player and _monster_player:
 		return Physics.SURF_TRACK # grips like tarmac anywhere, a gravel stage too
+	var tr := track
 	var c := tr.cfg
+	if car == _surf_car:
+		var d := car.d + (x - car.x) * _surf_nx + (y - car.y) * _surf_ny
+		var ad := absf(d)
+		if ad <= _surf_hw + 0.3:
+			if ad <= _surf_hw:
+				if _surf_in_cobbles:
+					return Physics.SURF_COBBLE
+				if _surf_loose_kind > 0:
+					return Track.loose_surf(_surf_loose_kind)
+			return road_surf
+		if _surf_pit_ok and signf(d) == signf(c.pit_offset):
+			return Physics.SURF_ASPHALT
+		match c.runoff_surface:
+			"asphalt": return Physics.SURF_ASPHALT
+			"gravel": return Physics.SURF_GRAVEL
+		return Physics.SURF_GRASS
+	var d := car.d + (x - car.x) * tr.sample(tr.NX, car.s) + (y - car.y) * tr.sample(tr.NY, car.s)
+	var ad := absf(d)
 	var hw := tr.half_at(car.s)
-	if ad <= hw + 0.3 or (car.is_player and _monster_player):
+	if ad <= hw + 0.3:
 		# a cobbled stretch (street stages) grips less than the tarmac round it; tracks without cobbles are untouched
-		if not c.cobbles.is_empty() and ad <= hw and not (car.is_player and _monster_player) and in_cobbles(tr.wrap_s(car.s)):
+		if not c.cobbles.is_empty() and ad <= hw and in_cobbles(tr.wrap_s(car.s)):
 			return Physics.SURF_COBBLE
 		# a gravel or dirt stretch of a street stage (TrackDef.loose_grip: Pszczyna's park) grips as it looks
 		if _loose and ad <= hw:
@@ -2021,9 +2148,18 @@ func step_free(car: RaceCar, dt: float, thr: float, brk: float, steer_in: float,
 		car.phys = null
 		return
 
-	var grade := G * tr.sample(tr.GRADE, car.s)
-	var tx := tr.sample(tr.TX, car.s)
-	var ty := tr.sample(tr.TY, car.s)
+	var car_s_wrap := tr.wrap_s(car.s)
+	var su := car_s_wrap / tr.step
+	var sfu := floorf(su)
+	var si0 := int(sfu) % tr.n
+	var si1 := (si0 + 1) % tr.n
+	var sfrac := su - sfu
+	var grade := G * tr.sample_at(tr.GRADE, si0, si1, sfrac)
+	var tx := tr.sample_at(tr.TX, si0, si1, sfrac)
+	var ty := tr.sample_at(tr.TY, si0, si1, sfrac)
+	var nx := tr.sample_at(tr.NX, si0, si1, sfrac)
+	var ny := tr.sample_at(tr.NY, si0, si1, sfrac)
+	var car_hw := tr.half if tr.HW.size() != tr.n or tr.n == 0 else tr.sample_at(tr.HW, si0, si1, sfrac)
 	# bots run the same driving aids the player chose — no free assist the player didn't pick
 	var drag_mul := slipstream(car, dt) if car.is_player else car.slip_drag
 	var mu := grip(car)
@@ -2032,12 +2168,22 @@ func step_free(car: RaceCar, dt: float, thr: float, brk: float, steer_in: float,
 	env.mu = mu
 	env.mass = mass
 	_surf_car = car
+	_surf_nx = nx
+	_surf_ny = ny
+	_surf_hw = car_hw
+	_surf_s_wrap = car_s_wrap
+	_surf_in_cobbles = not tr.cfg.cobbles.is_empty() and in_cobbles(car_s_wrap)
+	_surf_loose_kind = tr.loose_at(car_s_wrap) if _loose else 0
+	var sp := tr.rel(car.s)
+	_surf_pit_ok = sp > tr.cfg.pit_entry - 20.0 and sp < tr.cfg.pit_exit + 20.0
 	env.surface = _surface_fn
 	# a banked turn pulls the car down the slope, towards the inside
-	var bank := tr.bank_slope(car.s, car.d)
+	var bsl := tr.sample_at(tr.BANK, si0, si1, sfrac)
+	var bu := signf(bsl) * car.d + tr.half
+	var bank := bsl if bu > 0.0 and bu < tr.width + tr.cfg.runoff + 0.5 else 0.0
 	var bank_g := G * bank / sqrt(1.0 + bank * bank)
-	env.gx = -grade * tx - bank_g * tr.sample(tr.NX, car.s)
-	env.gy = -grade * ty - bank_g * tr.sample(tr.NY, car.s)
+	env.gx = -grade * tx - bank_g * nx
+	env.gy = -grade * ty - bank_g * ny
 	if car.is_player and limiter and rc and not car.rev:
 		# the limiter holds the car under the speed the flags allow and short of the car ahead; the driver
 		# still steers and brakes
@@ -2078,12 +2224,13 @@ func step_free(car: RaceCar, dt: float, thr: float, brk: float, steer_in: float,
 	if car.is_player and not mods.is_empty():
 		_apply_mods(car, env, input, dt)
 	cp.step(car, _ctl, env, dt)
+	_surf_car = null
 	car.shift_t = maxf(0.0, car.shift_t - dt)
 	car.hold_t = maxf(0.0, car.hold_t - dt)
 
-	var pr := tr.project(car.x, car.y, car.s)
-	move_s(car, tr.rel(pr[0] - car.s))
-	car.d = pr[1]
+	tr.project_into(car.x, car.y, car.s)
+	move_s(car, tr.rel(tr.proj_s - car.s))
+	car.d = tr.proj_d
 	barrier_contact(car, mass)
 
 	burn_fuel(car, cm.fuel_rate(cp.engine_power) * car.mix_burn * dt * s.fuel_mult)
@@ -2386,14 +2533,16 @@ func bot_mistake(car: RaceCar, severity := 1.0) -> void:
 ## so a glancing hit spins the car the way the corner struck.
 func barrier_contact(car: RaceCar, mass: float) -> void:
 	var tr := track
-	var lim := tr.limits(car.s)
+	tr.limits_into(car.s)
+	var lim0 := tr.lim_lo
+	var lim1 := tr.lim_hi
 	var cs := car.class_model.spec # each car's own size (the race's spec in a one-make race)
 	var hl := cs.length / 2.0
 	var hw := cs.width / 2.0
 	# a corner sits at most the half-diagonal from the centre (the interpolated normal is no longer than 1),
 	# so with that much room to both walls no corner can touch: skip the corner tests
 	var reach := sqrt(hl * hl + hw * hw) + 0.01
-	if car.d + reach < lim[1] + hw and car.d - reach > lim[0] - hw:
+	if car.d + reach < lim1 + hw and car.d - reach > lim0 - hw:
 		return
 	var nx := tr.sample(tr.NX, car.s)
 	var ny := tr.sample(tr.NY, car.s)
@@ -2402,14 +2551,17 @@ func barrier_contact(car: RaceCar, mass: float) -> void:
 	var hit := 0.0
 	var hit_f := 0.0 ## where the hardest hit came from (cosine against the heading), for the damaged parts
 	var hit_r := Vector2.ZERO ## and the corner it landed on (for the visual)
-	for side in [1.0, -1.0]:
-		var wall: float = lim[1] + hw if side > 0.0 else lim[0] - hw
+	for si in 2:
+		var side := 1.0 if si == 0 else -1.0
+		var wall: float = lim1 + hw if side > 0.0 else lim0 - hw
 		var pen := 0.0
 		var rx := 0.0
 		var ry := 0.0
-		for c in [[hl, hw], [hl, -hw], [-hl, hw], [-hl, -hw]]:
-			var ox: float = c[0] * ch - c[1] * sh
-			var oy: float = c[0] * sh + c[1] * ch
+		for ci in 4:
+			var sx := hl if ci < 2 else -hl
+			var sy := hw if (ci & 1) == 0 else -hw
+			var ox := sx * ch - sy * sh
+			var oy := sx * sh + sy * ch
 			var p: float = (car.d + ox * nx + oy * ny - wall) * side
 			if p > pen:
 				pen = p
@@ -2458,7 +2610,15 @@ func sat(a: RaceCar, b: RaceCar) -> PackedFloat64Array:
 	var sa := sin(a.heading)
 	var cb := cos(b.heading)
 	var sb := sin(b.heading)
-	var axes := [ca, sa, -sa, ca, cb, sb, -sb, cb]
+	var axes := _sat_axes
+	axes[0] = ca
+	axes[1] = sa
+	axes[2] = -sa
+	axes[3] = ca
+	axes[4] = cb
+	axes[5] = sb
+	axes[6] = -sb
+	axes[7] = cb
 	var dx := b.x - a.x
 	var dy := b.y - a.y
 	var best := INF
@@ -2567,9 +2727,9 @@ func room(car: RaceCar, ux: float, uy: float) -> float:
 	var lo: float
 	var hi: float
 	if car.control == "free":
-		var lim := tr.limits(car.s)
-		lo = lim[0]
-		hi = lim[1]
+		tr.limits_into(car.s)
+		lo = tr.lim_lo
+		hi = tr.lim_hi
 	else:
 		hi = tr.half_at(car.s) + tr.cfg.runoff - 1.0
 		lo = -hi
@@ -2585,20 +2745,21 @@ func shove(car: RaceCar, dx: float, dy: float) -> void:
 	if car.control == "free":
 		car.x += dx
 		car.y += dy
-		var pr := tr.project(car.x, car.y, car.s)
-		var lim := tr.limits(car.s)
-		var d := clampf(pr[1], lim[0], lim[1])
-		if d != pr[1]:
-			car.x += tr.sample(tr.NX, car.s) * (d - pr[1])
-			car.y += tr.sample(tr.NY, car.s) * (d - pr[1])
+		tr.project_into(car.x, car.y, car.s)
+		tr.limits_into(car.s)
+		var pd := tr.proj_d
+		var d := clampf(pd, tr.lim_lo, tr.lim_hi)
+		if d != pd:
+			car.x += tr.sample(tr.NX, car.s) * (d - pd)
+			car.y += tr.sample(tr.NY, car.s) * (d - pd)
 		car.d = d
 		return
 	var lim := tr.half_at(car.s) + tr.cfg.runoff - 1.0
 	car.d = clampf(car.d + dx * tr.sample(tr.NX, car.s) + dy * tr.sample(tr.NY, car.s), -lim, lim)
 	move_s(car, dx * tr.sample(tr.TX, car.s) + dy * tr.sample(tr.TY, car.s))
-	var q := tr.pos(car.s, car.d)
-	car.x = q[0]
-	car.y = q[1]
+	tr.pos_into(car.s, car.d)
+	car.x = tr.pos_x
+	car.y = tr.pos_y
 
 func kick(car: RaceCar, ix: float, iy: float, rx: float, ry: float) -> void:
 	if car.control == "free":
@@ -2650,16 +2811,16 @@ func _order_key(c: RaceCar) -> float:
 ## insertion sort over the persistent `order` array settles in close to O(n).
 func update_order() -> void:
 	for c in order:
-		_order_key_cache[c] = _order_key(c)
+		c._order_key = _order_key(c)
 	for i in range(1, order.size()):
 		var cur: RaceCar = order[i]
-		var cur_key: float = _order_key_cache[cur]
-		var cur_idx: int = _order_idx[cur]
+		var cur_key: float = cur._order_key
+		var cur_idx: int = cur._order_idx
 		var j := i - 1
 		while j >= 0:
 			var oj: RaceCar = order[j]
-			var oj_key: float = _order_key_cache[oj]
-			if oj_key > cur_key or (oj_key == cur_key and _order_idx[oj] < cur_idx):
+			var oj_key: float = oj._order_key
+			if oj_key > cur_key or (oj_key == cur_key and oj._order_idx < cur_idx):
 				break
 			order[j + 1] = oj
 			j -= 1

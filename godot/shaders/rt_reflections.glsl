@@ -272,8 +272,8 @@ Surface surface_at(ivec2 pixel, ivec2 size, vec3 cam_pos) {
 		roughness = 1.0 - roughness;
 	}
 	roughness /= 127.0 / 255.0;
-	if (dynamic_object) {
-		roughness *= 0.4; // car paint has a glossy clear coat the buffer does not record
+	if (dynamic_object && roughness < 0.48) {
+		roughness *= 0.4; // car paint has a glossy clear coat the buffer does not record (skip matte tyres/trim/driver)
 	}
 	float cut_off = params.settings.y;
 	float weight = 1.0 - smoothstep(cut_off * 0.35, cut_off, roughness);

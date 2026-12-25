@@ -16,6 +16,7 @@ signal leave_requested(to: String) ## "menu" or "stages"
 
 const MAP_KEY := "brzeszcze"
 const TICK := 1.0 / 120.0
+const AI_TICK := 1.0 / 30.0 ## ambient traffic & train AI cadence (visuals interpolate every rendered frame)
 const SKY_SHADER := preload("res://shaders/sky.gdshader")
 const CAR_SCENE := preload("res://scripts/ui/race_car_visual.tscn")
 const CAR_VISUAL := preload("res://scripts/ui/race_car_visual.gd")
@@ -78,7 +79,14 @@ var _volumetric := false ## the preset affords volumetric fog: sun shafts in the
 var headlights: Array[SpotLight3D] = []
 var reflections: CarReflections ## the street mirrored in the car's paint (presets with car_reflections)
 var lamp_lights: Array[OmniLight3D] = []
+var _lamp_decals: Array[Decal] = [] ## cached Pool Decal children of lamp_lights
+var _lamps_were_on := false
 var _lamp_reach := 200.0 ## m: the pooled lamp lights have faded out by here (_place_lamp_lights)
+var _mirror: RearMirror
+var _shadows := true
+var _garage_open := false
+var _still_frames := 0
+var _still_cam_xform := Transform3D()
 var route_mesh: MeshInstance3D
 var race_arrows: RacingArrows ## a race's racing-line chevrons on the map (EventField's track), in place of the GPS chevrons
 var route_mat: StandardMaterial3D
@@ -91,6 +99,7 @@ var building := false
 var active := false
 var paused := false
 var accumulator := 0.0
+var _ai_acc := 0.0
 var throttle := 0.0
 var brake := 0.0
 var handbrake := 0.0 ## Space or the pad's A button
@@ -119,6 +128,16 @@ var wx: WorldWeather ## the free-roam weather cycle (a pure function of the save
 var _wx_hour := 0.0 ## the clock's hour the cycle was last brought up to
 var _sky_hour := -1.0 ## hour and overcast last pushed to sky_mat (gates Sky.PROCESS_MODE_INCREMENTAL updates)
 var _sky_overcast := -1.0
+var _env_hour := -1.0 ## dirty gate for _apply_time() Environment/material/water/weather_fx updates
+var _env_wet := -1.0
+var _env_rain := -1.0
+var _env_snow := -1.0
+var _env_hail := -1.0
+var _env_fog := -1.0
+var _env_weather := ""
+var _env_quality := -1
+var _env_volumetric := false
+var _beams_were_on := false
 var _ref_hour := -1.0 ## hour, overcast, night, snow and fog last seen by CarReflections (refreshes the probe on weather/time changes)
 var _ref_overcast := -1.0
 var _ref_night := -1.0
@@ -133,6 +152,8 @@ var live: LiveEvents ## the generated events round the car (scripts/world/live_e
 var event_dressing: EventDressing ## the driven event's start gantry and spectators, only while it runs (scripts/world/event_dressing.gd)
 var _crashed_frame := false
 var _rival_nodes: Array[Node3D] = [] ## the field of a race on the map (EventField; StreetRivals for a drag), drawn
+var _rival_prev_v := PackedFloat32Array() ## last frame's rival speed per slot, for brake-lamp detection
+var _standings_t := 0.0 ## 10 Hz throttle for rv.standings() + hud.set_standings()
 const RIVAL_PAINTS := ["#1565c0", "#f9a825", "#2e7d32", "#6a1b9a", "#ef6c00", "#00838f", "#ad1457", "#4e342e", "#eceff1"]
 const RIVAL_MASS := 900.0 ## the car hit something hard this frame (a live drift zone loses its combo)
 var active_event := -1
@@ -183,7 +204,7 @@ func _ready() -> void:
 	viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	viewport.msaa_3d = Viewport.MSAA_2X
 	viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA if RenderingServer.get_current_rendering_method() != "gl_compatibility" else Viewport.SCREEN_SPACE_AA_DISABLED # Forward+ / Mobile only
-	viewport.positional_shadow_atlas_size = 2048
+	viewport.positional_shadow_atlas_size = 0
 	add_child(viewport)
 	view = TextureRect.new()
 	view.texture = viewport.get_texture()
@@ -205,12 +226,37 @@ func _ready() -> void:
 
 ## Rear-view mirror and lens flare (scripts/ui/rear_mirror.gd, lens_flare.gd).
 func _add_view_fx() -> void:
-	var mirror := RearMirror.new()
-	add_child(mirror)
+	_mirror = RearMirror.new()
+	add_child(_mirror)
 	# own_world_3d: viewport.world_3d itself is null, so the mirror rendered the race scene's world
-	mirror.setup(viewport.find_world_3d(), func() -> Node3D:
-		# (not over the full-screen map either: it covered the map's title and hint row)
-		return car_visual if visible and not paused and not _setup_open() and not (hud and hud.map_open) and is_instance_valid(car_visual) else null)
+	_mirror.setup(viewport.find_world_3d(), func() -> Node3D:
+		# (not over the full-screen map, event setup, garage, or away cutscene)
+		return car_visual if visible and not paused and cutscene == null and not _garage_open and not _setup_open() and not (hud and hud.map_open) and is_instance_valid(car_visual) else null)
+
+## Copies AA, upscaler, LOD and filtering settings from the main 3D viewport into the open-world viewport.
+func sync_viewport(src: SubViewport) -> void:
+	if viewport == null or src == null:
+		return
+	viewport.msaa_3d = src.msaa_3d
+	viewport.screen_space_aa = src.screen_space_aa
+	viewport.use_taa = src.use_taa
+	viewport.scaling_3d_mode = src.scaling_3d_mode
+	viewport.scaling_3d_scale = src.scaling_3d_scale
+	viewport.mesh_lod_threshold = src.mesh_lod_threshold
+	viewport.anisotropic_filtering_level = src.anisotropic_filtering_level
+	viewport.fsr_sharpness = src.fsr_sharpness
+	viewport.use_debanding = src.use_debanding
+
+func set_shadows(enabled: bool) -> void:
+	_shadows = enabled
+	if is_instance_valid(sun):
+		sun.shadow_enabled = _shadows
+
+func set_garage_open(covered: bool) -> void:
+	_garage_open = covered
+	if not covered and active and built and is_instance_valid(viewport):
+		_still_frames = 0
+		viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 
 static func available() -> bool:
 	return FileAccess.file_exists("res://data/world/%s.json" % MAP_KEY)
@@ -227,18 +273,14 @@ func open(spawn = "", opts := {}) -> void:
 	if opts.has("retro_material") and opts.retro_material:
 		view.material = opts.retro_material
 	if opts.has("source_viewport") and opts.source_viewport:
-		var src: SubViewport = opts.source_viewport
-		viewport.msaa_3d = src.msaa_3d
-		viewport.screen_space_aa = src.screen_space_aa
-		viewport.use_taa = src.use_taa
-		viewport.scaling_3d_mode = src.scaling_3d_mode
-		viewport.scaling_3d_scale = src.scaling_3d_scale
+		sync_viewport(opts.source_viewport)
 	audio = opts.get("audio", audio)
 	render_size = opts.get("render_size", render_size)
 	hud.set_hints(bool(opts.get("hints", false)))
 	show()
 	active = true
 	paused = false
+	_still_frames = 0
 	hud.show_pause(false)
 	_fit_view()
 	if not built:
@@ -246,7 +288,7 @@ func open(spawn = "", opts := {}) -> void:
 		await _build_world()
 	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	var t := Time.get_ticks_msec()
-	apply_graphics(int(opts.get("quality", quality)), bool(opts.get("ssao", true)), int(opts.get("reflections", -1)))
+	apply_graphics(int(opts.get("quality", quality)), bool(opts.get("ssao", true)), int(opts.get("reflections", -1)), bool(opts.get("shadows", _shadows)))
 	if drive:
 		drive.gearbox = gearbox
 		drive.assists = assists
@@ -278,6 +320,7 @@ func open(spawn = "", opts := {}) -> void:
 		_apply_look()
 	_t_log("fit car", t)
 	accumulator = 0.0
+	_ai_acc = 0.0
 	throttle = 0.0
 	brake = 0.0
 	steer = 0.0
@@ -306,6 +349,16 @@ func suspend() -> void:
 	hide()
 
 func _exit_tree() -> void:
+	if _build_task != -1:
+		var id := _build_task
+		_build_task = -1
+		while not WorkerThreadPool.is_task_completed(id):
+			RenderingServer.force_sync()
+			OS.delay_usec(500)
+		WorkerThreadPool.wait_for_task_completion(id)
+	if world != null and world.get_parent() == null:
+		world.free()
+		world = null
 	_water_mat = null
 	if live and live.is_running():
 		live.abandon()
@@ -341,23 +394,34 @@ func _build_world() -> void:
 		# keeps drawing the cover (its spinner never stalls); the world joins the viewport when it is done. The work
 		# starts at once: waiting for the cover's first frame first only added idle time.
 		_build_status = ["Reading the map of Brzeszcze", 0.02]
-		var task := WorkerThreadPool.add_task(_build_town_threaded, true, "Open world build")
+		_build_task = WorkerThreadPool.add_task(_build_town_threaded, true, "Open world build")
 		var fps_was := Engine.max_fps
 		Engine.max_fps = 30 # the cover needs few frames; leave the cores to the build
-		while not WorkerThreadPool.is_task_completed(task):
+		while _build_task != -1 and not WorkerThreadPool.is_task_completed(_build_task):
 			hud.show_loading(String(_build_status[0]), float(_build_status[1]))
 			# every RenderingServer call of the worker that returns something (a model's or a texture's load, a mesh
 			# read back) waits until this thread flushes the server's queue, which a frame does only once: flushing it
 			# here for most of each frame let the build run three times faster (windowed at 30 fps 4.9 s -> 1.4 s)
 			var until := Time.get_ticks_usec() + BUILD_PUMP_USEC
-			while Time.get_ticks_usec() < until and not WorkerThreadPool.is_task_completed(task):
+			while Time.get_ticks_usec() < until and _build_task != -1 and not WorkerThreadPool.is_task_completed(_build_task):
 				RenderingServer.force_sync()
 				OS.delay_usec(200)
+			if not is_inside_tree():
+				break
 			await get_tree().process_frame
-		WorkerThreadPool.wait_for_task_completion(task)
+		if _build_task != -1:
+			var id := _build_task
+			_build_task = -1
+			WorkerThreadPool.wait_for_task_completion(id)
 		Engine.max_fps = fps_was
 		map_tex = _build_map_tex
 		_build_map_tex = null
+		if not is_inside_tree():
+			if world != null and world.get_parent() == null:
+				world.free()
+				world = null
+			building = false
+			return
 	else:
 		_build_town_threaded()
 	if map == null:
@@ -412,6 +476,7 @@ func _t_log(what: String, since: int) -> void:
 		print("built %s in %d ms" % [what, Time.get_ticks_msec() - since])
 
 const BUILD_PUMP_USEC := 22000 ## of each cover frame spent serving the build's RenderingServer calls (the rest draws it)
+var _build_task := -1 ## WorkerThreadPool task id while _build_town_threaded runs, -1 when idle
 var _build_status: Array = ["", 0.0] ## [what is building, fraction] the worker reports to the cover
 var _build_map_tex: Texture2D
 
@@ -457,16 +522,20 @@ func _build_town_threaded() -> void:
 ## Applies a graphics preset's open-world parts: how far and how finely the sun's shadows reach, ambient occlusion,
 ## the car's reflections and the screen-space effects. reflections: the Options page's choice (0 off, 1 screen-space,
 ## 2 ray-traced, which the open world draws as screen-space), -1 for the preset's own.
-func apply_graphics(level: int, ssao := true, reflections_mode := -1) -> void:
+func apply_graphics(level: int, ssao := true, reflections_mode := -1, shadows := true) -> void:
 	quality = clampi(level, 0, GraphicsPresets.PRESETS.size() - 1)
+	_shadows = shadows
 	var p := GraphicsPresets.preset(quality)
 	if sun:
+		sun.shadow_enabled = _shadows
 		sun.directional_shadow_max_distance = p.ow_shadow_distance
 		sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS if int(p.ow_shadow_splits) <= 2 \
 			else DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
+		sun.directional_shadow_blend_splits = quality >= 2
 	if env:
 		env.ssao_enabled = ssao
 		env.ssr_enabled = (int(p.reflections) if reflections_mode < 0 else reflections_mode) > 0 and RenderingServer.get_current_rendering_method() != "gl_compatibility" # SSR is Forward+ only
+		env.ssr_max_steps = 32
 		env.ssil_enabled = bool(p.get("ssil", false))
 	if reflections:
 		reflections.visible = bool(p.get("car_reflections", false))
@@ -475,6 +544,12 @@ func apply_graphics(level: int, ssao := true, reflections_mode := -1) -> void:
 		car_visual.fx_quality = quality
 	if weather_fx:
 		weather_fx.set_quality(quality)
+	if _mirror:
+		_mirror.set_quality(quality)
+		if env:
+			_mirror.set_source_environment(env)
+	_env_hour = -1.0
+	_sky_hour = -1.0
 	if sky_mat:
 		_apply_time()
 	_apply_vegetation_quality()
@@ -503,13 +578,13 @@ func _build_environment() -> void:
 	env.background_mode = Environment.BG_SKY
 	env.sky = sky
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_sky_contribution = 0.7 # less blue on the white walls
+	env.ambient_light_sky_contribution = 0.8 # less blue on the white walls
 	env.ambient_light_color = Color(0.82, 0.78, 0.72)
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	SceneMood.base(env)
 	viewport.add_child(SpeedBlur.new()) # inside the 3D view, so it blurs the picture and not the HUD
 	env.ssao_enabled = true
-	env.ssr_max_steps = 48
+	env.ssr_max_steps = 32
 	env.ssr_fade_in = 0.12
 	env.ssr_fade_out = 1.6
 	env.ssr_depth_tolerance = 0.3
@@ -518,10 +593,12 @@ func _build_environment() -> void:
 	env.fog_enabled = true
 	env.fog_mode = Environment.FOG_MODE_EXPONENTIAL
 	env.fog_density = 0.00028
-	env.fog_aerial_perspective = 0.6
+	env.fog_aerial_perspective = 0.50
 	env.fog_sky_affect = 0.0
 	we.environment = env
 	world.add_child(we)
+	if _mirror:
+		_mirror.set_source_environment(env)
 	# the sun's lens flare (the races' LensFlare), drawn in this viewport under the HUD
 	var flare := LensFlare.new()
 	flare.source = self
@@ -530,10 +607,14 @@ func _build_environment() -> void:
 	sun.shadow_enabled = true
 	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
 	sun.directional_shadow_max_distance = 260.0
+	sun.directional_shadow_split_1 = 0.07
+	sun.directional_shadow_split_2 = 0.20
+	sun.directional_shadow_split_3 = 0.48
+	sun.directional_shadow_pancake_size = 20.0
 	sun.shadow_blur = 1.2
 	# a wall edge-on to the high sun self-shadowed in blocky patches that flipped as the sun crept (TASKS 14)
-	sun.shadow_bias = 0.3
-	sun.shadow_normal_bias = 3.0
+	sun.shadow_bias = 0.06
+	sun.shadow_normal_bias = 0.75
 	world.add_child(sun)
 	camera = Camera3D.new()
 	camera.near = 0.25
@@ -545,166 +626,205 @@ func _build_environment() -> void:
 
 ## Sun, sky, fog and lights for the hour: Brzeszcze in early summer, sunrise ~4:45, sunset ~20:45.
 func _apply_time() -> void:
-	var day_frac := clampf((hour - 4.75) / 16.0, 0.0, 1.0)
-	var elev := deg_to_rad(63.0) * sin(PI * day_frac) if hour > 4.75 and hour < 20.75 else 0.0
-	# the midday sun is held down to about 37 degrees (a September sun): a near-overhead sun lit every wall and road
-	# alike and cast no shadows worth seeing. A soft cap, so a sun below about 20 degrees (the golden hour) is as before
-	elev = NOON_CAP * tanh(elev / NOON_CAP)
-	var below := 0.0
-	if hour <= 4.75 or hour >= 20.75:
-		var h := hour if hour >= 20.75 else hour + 24.0
-		below = clampf((h - 20.75) / 2.0, 0.0, 1.0) * clampf((28.75 - h) / 2.0, 0.0, 1.0)
-		elev = -deg_to_rad(14.0) * below
-	var az := deg_to_rad(lerpf(50.0, 310.0, day_frac))
-	var dir := Vector3(sin(az) * cos(elev), sin(elev), -cos(az) * cos(elev)).normalized()
-	var day := clampf(elev / deg_to_rad(12.0) + 0.15, 0.0, 1.0)
-	var overcast := WeatherParticles.overcast_amount(wet, rain, snow, hail)
-	# the golden hour: from about 25 degrees down the sun turns gold, deepest a few degrees over the horizon
-	var elev_deg := rad_to_deg(elev)
-	golden = (1.0 - smoothstep(4.0, 25.0, elev_deg)) * smoothstep(-3.0, 1.5, elev_deg) * (1.0 - overcast)
-	night = 1.0 - day
-	var sun_dir := dir if elev > -0.02 else Vector3(-dir.x, absf(dir.y) + 0.5, -dir.z).normalized() # moonlight
-	sun.basis = Basis.looking_at(-sun_dir, Vector3.UP)
-	var day_col := Color(1.0, 0.95, 0.86)
-	var gold_col := Color(1.0, 0.55, 0.24)
-	var moon_col := Color(0.6, 0.7, 1.0)
-	sun.light_color = moon_col.lerp(day_col.lerp(gold_col, golden), day)
-	# a strong sun against a cooler, dimmer fill (about 3:1): crisp shadows by day, warm faces and long lavender
-	# shadows at the golden hour; after dark a faint blue moon, so the lamps and headlights make the light
-	# midday: the sun up a little and the fill down, so faces turned from the sun drop to about a quarter of the lit
-	# ones; the fill's sky share cools those shadows
-	var midday := smoothstep(22.0, 32.0, elev_deg) # 0 through the golden hour and the night, which keep their look
-	sun.light_energy = lerpf(0.2, 2.0, day) * lerpf(1.0, 1.05, golden) * (1.0 + 0.12 * midday) * (1.0 - overcast * 0.62)
-	sun.shadow_opacity = lerpf(0.6, 1.0, day) * (1.0 - overcast * 0.45)
-	var sky_dirty := _sky_hour < 0.0 or absf(hour - _sky_hour) >= 0.005 \
-		or absf(overcast - _sky_overcast) >= 0.005 or (overcast == 0.0) != (_sky_overcast == 0.0)
-	if sky_dirty:
-		_sky_hour = hour
-		_sky_overcast = overcast
-		sky_mat.set_shader_parameter("sun_dir", dir)
-		sky_mat.set_shader_parameter("moon_dir", Vector3(-dir.x, 0.6, -dir.z).normalized())
-		sky_mat.set_shader_parameter("night", night)
-		sky_mat.set_shader_parameter("overcast", overcast)
-		sky_mat.set_shader_parameter("star_amount", clampf(night * 1.4 - 0.3, 0.0, 1.0) * 0.12) # under the night exposure and glow
-		# a deep blue night sky (not black), a richer blue overhead by day, greyed under rain or snow (as race_world)
-		# (the golden sky stays a clean blue overhead: a pink horizon blended into it went lavender through ACES)
-		var top := Color(0.035, 0.065, 0.2).lerp(Color(0.13, 0.33, 0.72).lerp(Color(0.16, 0.4, 0.7), golden), day) \
-			.lerp(WORLD.SKY_TOP_OVERCAST, overcast * 0.72 * day)
-		var horizon := Color(0.06, 0.1, 0.22).lerp(Color(0.6, 0.73, 0.88).lerp(Color(0.98, 0.78, 0.5), golden * 0.8), day) \
-			.lerp(WORLD.HORIZON_OVERCAST, overcast * 0.7 * day)
-		sky_mat.set_shader_parameter("top_color", top)
-		sky_mat.set_shader_parameter("horizon_color", horizon)
-		sky_mat.set_shader_parameter("glow_color", Color(1.0, 0.48, 0.2))
-		sky_mat.set_shader_parameter("glow_amount", golden)
-		sky_mat.set_shader_parameter("sun_color", day_col.lerp(gold_col, golden))
-		sky_mat.set_shader_parameter("sky_energy", lerpf(0.8, 1.0, day))
-		# the town's sodium glow low on the night horizon, lighting the cloud bellies from below
-		sky_mat.set_shader_parameter("city_glow", Color(0.5, 0.3, 0.16) * 0.22 * night * (1.0 - overcast * 0.5))
-		sky_mat.set_shader_parameter("cloud_lit", Color(0.13, 0.15, 0.24).lerp(Color(1, 1, 1).lerp(Color(1.0, 0.68, 0.46), golden), day) \
-			.lerp(WORLD.HORIZON_OVERCAST, overcast * 0.5 * day))
-		sky_mat.set_shader_parameter("cloud_shade", Color(0.05, 0.06, 0.11).lerp(Color(0.55, 0.6, 0.7).lerp(Color(0.62, 0.5, 0.6), golden), day) \
-			.lerp(WORLD.SKY_TOP_OVERCAST.darkened(0.2), overcast * day))
-		sky_mat.set_shader_parameter("halo_amount", (0.15 * day + 0.65 * golden) * (1.0 - overcast))
-	if reflections and (_ref_hour < 0.0 or absf(overcast - _ref_overcast) >= 0.08 \
-			or absf(night - _ref_night) >= 0.08 or absf(hour - _ref_hour) >= 0.25 \
-			or absf(snow - _ref_snow) >= 0.08 or absf(fog - _ref_fog) >= 0.08 \
-			or (overcast == 0.0) != (_ref_overcast == 0.0)):
-		_ref_hour = hour
-		_ref_overcast = overcast
-		_ref_night = night
-		_ref_snow = snow
-		_ref_fog = fog
-		reflections.refresh()
-	# sunlit haze: thicker and gold towards the sun, so the distance glows behind the trees; greyer and thicker in rain/snow
-	env.fog_light_color = Color(0.03, 0.05, 0.11).lerp(Color(0.66, 0.75, 0.87).lerp(Color(0.97, 0.64, 0.4), golden), day) \
-		.lerp(WORLD.FOG_RAIN * lerpf(0.04, 1.0, day), overcast * 0.6)
-	env.fog_sun_scatter = 0.6 * golden
-	# plus a daytime haze, so the far blocks and trees fall back into a paler blue and the near ones stand out
-	env.fog_density = 0.00028 * lerpf(1.0, 2.4, golden) * lerpf(1.0, 1.6, night) + 0.00045 * midday \
-		+ 0.00045 * overcast + 0.0024 * maxf(rain, maxf(snow * 0.75, hail))
-	env.fog_aerial_perspective = lerpf(0.6, 0.85, midday) * (1.0 - overcast * 0.6)
-	# a mission's fog: the haze thickens to a race's fog, grey and lit by the dimmed sun, and hides the sky's horizon
-	env.fog_sky_affect = 0.85 * fog
-	if fog > 0.0:
-		env.fog_density = lerpf(env.fog_density, FOG_DENSITY, fog)
-		# fog has its own grey, not the sky's: aerial perspective would tint it with the clear sky behind (a blue haze
-		# under a blue sky, not fog)
-		env.fog_aerial_perspective = lerpf(env.fog_aerial_perspective, 0.0, fog)
-		env.fog_light_color = env.fog_light_color.lerp(Color(0.6, 0.62, 0.64) * lerpf(0.05, 1.0, day), 0.75 * fog)
-		env.fog_sun_scatter *= 1.0 - fog
-		sun.light_energy *= lerpf(1.0, 0.55, fog)
-		sun.shadow_opacity *= lerpf(1.0, 0.6, fog)
-	# the fill: a cool sky blue by day (the shadow colour), lavender at the golden hour, neutral grey under cloud, a dim moonlit blue at night
-	env.ambient_light_energy = lerpf(0.95, 0.48, day) * lerpf(1.0, 0.75, golden) * (1.0 - 0.25 * midday) * (1.0 - overcast * 0.2)
-	env.ambient_light_color = Color(0.34, 0.42, 0.72).lerp(Color(0.78, 0.8, 0.86).lerp(Color(0.66, 0.66, 0.88), golden * 0.7), day) \
-		.lerp(Color(0.66, 0.76, 0.95), 0.5 * midday).lerp(WORLD.FILL_OVERCAST, overcast * day)
-	env.ambient_light_sky_contribution = lerpf(0.25, 0.6, day) * lerpf(1.0, 0.6, golden) # the pink sky would wash the shadows out
-	SceneMood.by_hour(env, day, golden, night, 1.06) # ACES already deepens the colour
-	env.glow_bloom += 0.03 * night * clampf(rain * 1.5, 0.0, 1.0)
-	if weather_fx:
-		weather_fx.update(rain, snow, hail, fog, weather == "fog", quality)
-		weather_fx.place(camera)
-	# contact shadows also darken sunlit ground a little by day: under the car, at wall feet, kerbs and fences
-	env.ssao_light_affect = lerpf(0.12, 0.3, midday)
-	env.ssao_intensity = lerpf(2.2, 2.8, midday)
-	# Ultra: sun shafts through the trees and between the houses (volumetric fog lit by the low sun)
-	var shafts := _volumetric and golden > 0.05 and day > 0.2 and fog < 0.1
-	if env.volumetric_fog_enabled != shafts:
-		env.volumetric_fog_enabled = shafts
-	if shafts:
-		env.volumetric_fog_density = 0.0045 * golden
-		env.volumetric_fog_albedo = Color(1.0, 0.86, 0.7)
-		env.volumetric_fog_length = 160.0
-		env.volumetric_fog_anisotropy = 0.7 # forward scattering: the shafts glow looking into the sun
-		sun.light_volumetric_fog_energy = 1.6
-	# streetlamps, windows and headlights after dusk
-	var lamps_on := clampf((night - 0.35) * 3.0, 0.0, 1.0)
-	if builder:
-		if builder.lamp_material:
-			builder.lamp_material.emission_energy_multiplier = 14.0 * lamps_on # bright enough to bloom
-		var damp := maxf(wet, NIGHT_DAMP * lamps_on)
-		for m in builder.night_materials:
-			m.set_shader_parameter("night", lamps_on)
-		for m in builder.wet_materials:
-			var street := m.shader == TOWN_ROAD_SHADER or m.shader == PAVEMENT_SHADER # night dew is on the streets, not the walls
-			m.set_shader_parameter("wet", damp if street else wet)
-			m.set_shader_parameter("rain", rain)
-			m.set_shader_parameter("snow", snow)
-	if _water_mat == null and is_instance_valid(world):
-		var wg := world.get_node_or_null("Water")
-		if wg and wg.get_child_count() > 0:
-			var wi := wg.get_child(0) as MeshInstance3D
-			if wi and wi.material_override is ShaderMaterial:
-				_water_mat = wi.material_override as ShaderMaterial
-	if _water_mat:
-		if sky_mat:
-			var s_top = sky_mat.get_shader_parameter("top_color")
-			var s_hor = sky_mat.get_shader_parameter("horizon_color")
-			if s_top is Color:
-				_water_mat.set_shader_parameter("sky_top", s_top)
-			if s_hor is Color:
-				_water_mat.set_shader_parameter("sky_horizon", s_hor)
-		_water_mat.set_shader_parameter("sun_dir", dir)
-		_water_mat.set_shader_parameter("sun_color", day_col.lerp(gold_col, golden))
-		_water_mat.set_shader_parameter("sun_power", clampf(sun.light_energy * 0.55, 0.0, 1.4))
-		_water_mat.set_shader_parameter("night", night)
-		_water_mat.set_shader_parameter("wet", wet)
-		_water_mat.set_shader_parameter("rain", rain)
-		_water_mat.set_shader_parameter("snow", snow)
+	var env_dirty := _env_hour < 0.0 or absf(hour - _env_hour) >= 0.005 \
+		or absf(wet - _env_wet) >= 0.001 or absf(rain - _env_rain) >= 0.001 \
+		or absf(snow - _env_snow) >= 0.001 or absf(hail - _env_hail) >= 0.001 \
+		or absf(fog - _env_fog) >= 0.001 or weather != _env_weather \
+		or quality != _env_quality or _volumetric != _env_volumetric \
+		or (wet == 0.0) != (_env_wet == 0.0) or (rain == 0.0) != (_env_rain == 0.0) \
+		or (snow == 0.0) != (_env_snow == 0.0) or (hail == 0.0) != (_env_hail == 0.0) \
+		or (fog == 0.0) != (_env_fog == 0.0)
+	if env_dirty:
+		_env_hour = hour
+		_env_wet = wet
+		_env_rain = rain
+		_env_snow = snow
+		_env_hail = hail
+		_env_fog = fog
+		_env_weather = weather
+		_env_quality = quality
+		_env_volumetric = _volumetric
+		var day_frac := clampf((hour - 4.75) / 16.0, 0.0, 1.0)
+		var elev := deg_to_rad(63.0) * sin(PI * day_frac) if hour > 4.75 and hour < 20.75 else 0.0
+		# the midday sun is held down to about 37 degrees (a September sun): a near-overhead sun lit every wall and road
+		# alike and cast no shadows worth seeing. A soft cap, so a sun below about 20 degrees (the golden hour) is as before
+		elev = NOON_CAP * tanh(elev / NOON_CAP)
+		var below := 0.0
+		if hour <= 4.75 or hour >= 20.75:
+			var h := hour if hour >= 20.75 else hour + 24.0
+			below = clampf((h - 20.75) / 2.0, 0.0, 1.0) * clampf((28.75 - h) / 2.0, 0.0, 1.0)
+			elev = -deg_to_rad(14.0) * below
+		var az := deg_to_rad(lerpf(50.0, 310.0, day_frac))
+		var dir := Vector3(sin(az) * cos(elev), sin(elev), -cos(az) * cos(elev)).normalized()
+		var day := clampf(elev / deg_to_rad(12.0) + 0.15, 0.0, 1.0)
+		var overcast := WeatherParticles.overcast_amount(wet, rain, snow, hail)
+		# the golden hour: from about 25 degrees down the sun turns gold, deepest a few degrees over the horizon
+		var elev_deg := rad_to_deg(elev)
+		golden = (1.0 - smoothstep(4.0, 25.0, elev_deg)) * smoothstep(-3.0, 1.5, elev_deg) * (1.0 - overcast)
+		night = 1.0 - day
+		var sun_dir := dir if elev > -0.02 else Vector3(-dir.x, absf(dir.y) + 0.5, -dir.z).normalized() # moonlight
+		sun.basis = Basis.looking_at(-sun_dir, Vector3.UP)
+		var day_col := Color(1.0, 0.95, 0.86)
+		var gold_col := Color(1.0, 0.55, 0.24)
+		var moon_col := Color(0.6, 0.7, 1.0)
+		sun.light_color = moon_col.lerp(day_col.lerp(gold_col, golden), day)
+		# a strong sun against a cooler, dimmer fill (about 3:1): crisp shadows by day, warm faces and long lavender
+		# shadows at the golden hour; after dark a faint blue moon, so the lamps and headlights make the light
+		# midday: the sun up a little and the fill down, so faces turned from the sun drop to about a quarter of the lit
+		# ones; the fill's sky share cools those shadows
+		var midday := smoothstep(22.0, 32.0, elev_deg) # 0 through the golden hour and the night, which keep their look
+		sun.light_energy = lerpf(0.2, 2.0, day) * lerpf(1.0, 1.05, golden) * (1.0 + 0.12 * midday) * (1.0 - overcast * 0.62)
+		sun.shadow_opacity = lerpf(0.6, 1.0, day) * (1.0 - overcast * 0.45)
+		var sky_dirty := _sky_hour < 0.0 or absf(hour - _sky_hour) >= 0.04 \
+			or absf(overcast - _sky_overcast) >= 0.005 or (overcast == 0.0) != (_sky_overcast == 0.0)
+		if sky_dirty:
+			_sky_hour = hour
+			_sky_overcast = overcast
+			sky_mat.set_shader_parameter("sun_dir", dir)
+			sky_mat.set_shader_parameter("moon_dir", Vector3(-dir.x, 0.6, -dir.z).normalized())
+			sky_mat.set_shader_parameter("night", night)
+			sky_mat.set_shader_parameter("overcast", overcast)
+			sky_mat.set_shader_parameter("star_amount", clampf(night * 1.4 - 0.3, 0.0, 1.0) * 0.12) # under the night exposure and glow
+			# a deep blue night sky (not black), a richer blue overhead by day, greyed under rain or snow (as race_world)
+			# (the golden sky stays a clean blue overhead: a pink horizon blended into it went lavender through ACES)
+			var top := Color(0.035, 0.065, 0.2).lerp(Color(0.13, 0.33, 0.72).lerp(Color(0.16, 0.4, 0.7), golden), day) \
+				.lerp(WORLD.SKY_TOP_OVERCAST, overcast * 0.72 * day)
+			var horizon := Color(0.06, 0.1, 0.22).lerp(Color(0.6, 0.73, 0.88).lerp(Color(0.98, 0.78, 0.5), golden * 0.8), day) \
+				.lerp(WORLD.HORIZON_OVERCAST, overcast * 0.7 * day)
+			sky_mat.set_shader_parameter("top_color", top)
+			sky_mat.set_shader_parameter("horizon_color", horizon)
+			sky_mat.set_shader_parameter("ground_color", Color(0.05, 0.06, 0.08).lerp(Color(0.22, 0.24, 0.20), day))
+			sky_mat.set_shader_parameter("glow_color", Color(1.0, 0.48, 0.2))
+			sky_mat.set_shader_parameter("glow_amount", golden)
+			sky_mat.set_shader_parameter("sun_color", day_col.lerp(gold_col, golden))
+			sky_mat.set_shader_parameter("sky_energy", lerpf(0.8, 1.0, day))
+			# the town's sodium glow low on the night horizon, lighting the cloud bellies from below
+			sky_mat.set_shader_parameter("city_glow", Color(0.5, 0.3, 0.16) * 0.22 * night * (1.0 - overcast * 0.5))
+			sky_mat.set_shader_parameter("cloud_lit", Color(0.13, 0.15, 0.24).lerp(Color(1, 1, 1).lerp(Color(1.0, 0.68, 0.46), golden), day) \
+				.lerp(WORLD.HORIZON_OVERCAST, overcast * 0.5 * day))
+			sky_mat.set_shader_parameter("cloud_shade", Color(0.05, 0.06, 0.11).lerp(Color(0.55, 0.6, 0.7).lerp(Color(0.62, 0.5, 0.6), golden), day) \
+				.lerp(WORLD.SKY_TOP_OVERCAST.darkened(0.2), overcast * day))
+			sky_mat.set_shader_parameter("halo_amount", (0.15 * day + 0.65 * golden) * (1.0 - overcast))
+		if reflections and (_ref_hour < 0.0 or absf(overcast - _ref_overcast) >= 0.08 \
+				or absf(night - _ref_night) >= 0.08 or absf(hour - _ref_hour) >= 0.25 \
+				or absf(snow - _ref_snow) >= 0.08 or absf(fog - _ref_fog) >= 0.08 \
+				or (overcast == 0.0) != (_ref_overcast == 0.0)):
+			_ref_hour = hour
+			_ref_overcast = overcast
+			_ref_night = night
+			_ref_snow = snow
+			_ref_fog = fog
+			reflections.refresh()
+		# sunlit haze: thicker and gold towards the sun, so the distance glows behind the trees; greyer and thicker in rain/snow
+		env.fog_light_color = Color(0.03, 0.05, 0.11).lerp(Color(0.66, 0.75, 0.87).lerp(Color(0.97, 0.64, 0.4), golden), day) \
+			.lerp(WORLD.FOG_RAIN * lerpf(0.04, 1.0, day), overcast * 0.6)
+		env.fog_sun_scatter = 0.6 * golden
+		# plus a daytime haze, so the far blocks and trees fall back into a paler blue and the near ones stand out
+		env.fog_density = 0.00028 * lerpf(1.0, 2.4, golden) * lerpf(1.0, 1.6, night) \
+			+ 0.00045 * overcast + 0.0024 * maxf(rain, maxf(snow * 0.75, hail))
+		env.fog_aerial_perspective = 0.50 * (1.0 - overcast * 0.6)
+		# a mission's fog: the haze thickens to a race's fog, grey and lit by the dimmed sun, and hides the sky's horizon
+		env.fog_sky_affect = 0.85 * fog
+		if fog > 0.0:
+			env.fog_density = lerpf(env.fog_density, FOG_DENSITY, fog)
+			# fog has its own grey, not the sky's: aerial perspective would tint it with the clear sky behind (a blue haze
+			# under a blue sky, not fog)
+			env.fog_aerial_perspective = lerpf(env.fog_aerial_perspective, 0.0, fog)
+			env.fog_light_color = env.fog_light_color.lerp(Color(0.6, 0.62, 0.64) * lerpf(0.05, 1.0, day), 0.75 * fog)
+			env.fog_sun_scatter *= 1.0 - fog
+			sun.light_energy *= lerpf(1.0, 0.55, fog)
+			sun.shadow_opacity *= lerpf(1.0, 0.6, fog)
+		# the fill: a cool sky blue by day (the shadow colour), lavender at the golden hour, neutral grey under cloud, a dim moonlit blue at night
+		env.ambient_light_energy = lerpf(0.76, 0.38, day) * lerpf(1.0, 0.75, golden) * (1.0 - 0.25 * midday) * (1.0 - overcast * 0.2)
+		env.ambient_light_color = Color(0.34, 0.42, 0.72).lerp(Color(0.78, 0.8, 0.86).lerp(Color(0.66, 0.66, 0.88), golden * 0.7), day) \
+			.lerp(Color(0.66, 0.76, 0.95), 0.5 * midday).lerp(WORLD.FILL_OVERCAST, overcast * day)
+		env.ambient_light_sky_contribution = lerpf(0.65, 0.85, day)
+		SceneMood.by_hour(env, day, golden, night, 1.06) # ACES already deepens the colour
+		env.glow_bloom += 0.03 * night * clampf(rain * 1.5, 0.0, 1.0)
+		if weather_fx:
+			weather_fx.update(rain, snow, hail, fog, weather == "fog", quality)
+		# contact shadows also darken sunlit ground a little by day: under the car, at wall feet, kerbs and fences
+		env.ssao_light_affect = lerpf(0.12, 0.3, midday)
+		env.ssao_intensity = lerpf(2.2, 2.8, midday)
+		# Ultra: sun shafts through the trees and between the houses (volumetric fog lit by the low sun)
+		var shafts := _volumetric and golden > 0.05 and day > 0.2 and fog < 0.1
+		if env.volumetric_fog_enabled != shafts:
+			env.volumetric_fog_enabled = shafts
+		if shafts:
+			env.volumetric_fog_density = 0.0045 * golden
+			env.volumetric_fog_albedo = Color(1.0, 0.86, 0.7)
+			env.volumetric_fog_length = 160.0
+			env.volumetric_fog_anisotropy = 0.7 # forward scattering: the shafts glow looking into the sun
+			sun.light_volumetric_fog_energy = 1.6
+		# streetlamps, windows and headlights after dusk
+		var lamps_on_mat := clampf((night - 0.35) * 3.0, 0.0, 1.0)
+		if builder:
+			if builder.lamp_material:
+				builder.lamp_material.emission_energy_multiplier = 14.0 * lamps_on_mat # bright enough to bloom
+			var damp := maxf(wet, NIGHT_DAMP * lamps_on_mat)
+			for m in builder.night_materials:
+				m.set_shader_parameter("night", lamps_on_mat)
+			for m in builder.wet_materials:
+				var street := m.shader == TOWN_ROAD_SHADER or m.shader == PAVEMENT_SHADER # night dew is on the streets, not the walls
+				m.set_shader_parameter("wet", damp if street else wet)
+				m.set_shader_parameter("rain", rain)
+				m.set_shader_parameter("snow", snow)
+		if _water_mat == null and is_instance_valid(world):
+			var wg := world.get_node_or_null("Water")
+			if wg and wg.get_child_count() > 0:
+				var wi := wg.get_child(0) as MeshInstance3D
+				if wi and wi.material_override is ShaderMaterial:
+					_water_mat = wi.material_override as ShaderMaterial
+		if _water_mat:
+			if sky_mat:
+				var s_top = sky_mat.get_shader_parameter("top_color")
+				var s_hor = sky_mat.get_shader_parameter("horizon_color")
+				if s_top is Color:
+					_water_mat.set_shader_parameter("sky_top", s_top)
+				if s_hor is Color:
+					_water_mat.set_shader_parameter("sky_horizon", s_hor)
+			_water_mat.set_shader_parameter("sun_dir", dir)
+			_water_mat.set_shader_parameter("sun_color", day_col.lerp(gold_col, golden))
+			_water_mat.set_shader_parameter("sun_power", clampf(sun.light_energy * 0.55, 0.0, 1.4))
+			_water_mat.set_shader_parameter("night", night)
+			_water_mat.set_shader_parameter("wet", wet)
+			_water_mat.set_shader_parameter("rain", rain)
+			_water_mat.set_shader_parameter("snow", snow)
+		if car_visual != null and car_visual.has_method("set_coat_weather"):
+			var probe_active := reflections != null and reflections.visible
+			car_visual.set_coat_weather(overcast, fog, probe_active)
 	# the beams with the lamp lenses (race_car_visual.gd set_lamps follows the same level)
 	var beams: float = CAR_VISUAL.headlamp_level(night)
-	for h in headlights: # (a smashed headlamp throws no beam)
-		h.light_energy = HEADLIGHT_ENERGY * beams * car_visual.lamp_working(h.position.x < 0.0, true)
-		h.visible = beams > 0.0
+	if beams > 0.0:
+		_beams_were_on = true
+		for h in headlights: # (a smashed headlamp throws no beam)
+			h.light_energy = HEADLIGHT_ENERGY * beams * car_visual.lamp_working(h.position.x < 0.0, true)
+			h.visible = true
+	elif _beams_were_on or env_dirty:
+		_beams_were_on = false
+		for h in headlights:
+			h.light_energy = 0.0
+			h.visible = false
 	# each pooled lamp fades out towards the farthest one's distance, so a lamp never snaps on or off as the pool
 	# moves from one to the next (_place_lamp_lights); the tarmac is dark, so its pool is mostly the decal's glow
-	var here := Vector2(drive.car.x, drive.car.y) if drive else Vector2.ZERO
-	for l in lamp_lights:
-		var d := Vector2(l.position.x, l.position.z).distance_to(here)
-		var near := (1.0 - smoothstep(_lamp_reach * 0.7, _lamp_reach, d)) * lamps_on
-		l.light_energy = 4.5 * near
-		(l.get_child(0) as Decal).emission_energy = LAMP_POOL_GLOW * near * (1.0 + 0.4 * wet)
-		l.visible = lamps_on > 0.02
+	var lamps_on := clampf((night - 0.35) * 3.0, 0.0, 1.0)
+	if lamps_on > 0.02:
+		_lamps_were_on = true
+		var here := Vector2(drive.car.x, drive.car.y) if drive else Vector2.ZERO
+		var wet_mul := LAMP_POOL_GLOW * (1.0 + 0.4 * wet)
+		for i in lamp_lights.size():
+			var l := lamp_lights[i]
+			var d := Vector2(l.position.x, l.position.z).distance_to(here)
+			var near := (1.0 - smoothstep(_lamp_reach * 0.7, _lamp_reach, d)) * lamps_on
+			l.light_energy = 4.5 * near
+			_lamp_decals[i].emission_energy = wet_mul * near
+			l.visible = true
+	elif _lamps_were_on:
+		_lamps_were_on = false
+		for i in lamp_lights.size():
+			lamp_lights[i].light_energy = 0.0
+			_lamp_decals[i].emission_energy = 0.0
+			lamp_lights[i].visible = false
 
 ## Dipped beams: aimed down onto the road, brightest in the middle of the cone and fading with distance, so the road
 ## ahead is lit and a wall 20 m off gets a soft pool up to the first floor, not a white sheet over the whole facade
@@ -748,6 +868,7 @@ func _build_lamp_lights() -> void:
 		l.add_child(pool)
 		world.add_child(l)
 		lamp_lights.append(l)
+		_lamp_decals.append(pool)
 
 static func _lamp_pool_texture() -> GradientTexture2D:
 	var g := Gradient.new()
@@ -1156,6 +1277,7 @@ func _start_run(lev: Dictionary) -> void:
 	hud.hide_event()
 	gps_waypoint = false
 	_spawn_rivals()
+	_standings_t = 0.0
 	_live_cp_beacon()
 	_event_beacons(false)
 	_recompute_route()
@@ -1190,6 +1312,7 @@ func _after_run() -> void:
 	if hud:
 		hud.set_live("", "", Color.WHITE)
 		hud.set_standings([], Color.WHITE)
+	_standings_t = 0.0
 	if not _saved_weather.is_empty():
 		set_weather(_saved_weather)
 		_saved_weather = {}
@@ -1327,20 +1450,24 @@ func _update_live(delta: float) -> void:
 			ef.player_hits.clear()
 		match r:
 			"go":
+				_standings_t = 0.0
 				hud.notify("GO!", String(lev.title), lev.color)
 			"cp":
+				_standings_t = 0.0
 				_live_cp_beacon()
 				_recompute_route()
 				hud.notify("CHECKPOINT", LiveEvents.clock_text(float(live.run.t)), lev.color)
 			"warn":
 				hud.notify(String(LiveEvents.NOTICES.get(live.run.notice, "")), "", Color("#ff5a4a"))
 			"stage_done":
+				_standings_t = 0.0
 				var n := (live.run.stage_times as Array).size()
 				hud.notify("SS%d DONE · %s" % [n, LiveEvents.clock_text(float(live.run.stage_times[n - 1]))],
 					"P%d overall · drive the liaison to SS%d" % [live.rally_place(), n + 1], lev.color)
 				_live_cp_beacon()
 				_recompute_route()
 			"stage":
+				_standings_t = 0.0
 				var sp := live.stage_pose(int(live.run.stage)) # on the line, facing down the stage
 				drive.place(sp[0], float(sp[1]))
 				snap_camera()
@@ -1354,8 +1481,11 @@ func _update_live(delta: float) -> void:
 			_update_race_arrows()
 			var lines := live.hud_lines(cp)
 			hud.set_live(String(lines[0]), String(lines[1]), lev.color)
-			var rv = live.rivals()
-			hud.set_standings(rv.standings() if rv else [], lev.color) # the timing list, as a race has
+			_standings_t -= delta
+			if _standings_t <= 0.0:
+				_standings_t = 0.1
+				var rv = live.rivals()
+				hud.set_standings(rv.standings() if rv else [], lev.color) # the timing list, as a race has
 		return
 	hud.set_live("", "", Color.WHITE)
 	hud.set_standings([], Color.WHITE)
@@ -1570,6 +1700,8 @@ func _spawn_rivals() -> void:
 		tag.layers = CarReflections.OVERLAY_LAYER # never mirrored in the car's glass
 		node.add_child(tag)
 		_rival_nodes.append(node)
+	_rival_prev_v.resize(rv.rivals.size())
+	_rival_prev_v.fill(-1.0)
 	_update_rivals(0.0)
 	_start_race_arrows()
 
@@ -1578,6 +1710,7 @@ func _clear_rivals() -> void:
 		if is_instance_valid(n):
 			n.queue_free()
 	_rival_nodes.clear()
+	_rival_prev_v.clear()
 	if race_arrows:
 		race_arrows.set_track(null)
 	if hud:
@@ -1641,15 +1774,18 @@ func _update_rivals(delta: float) -> void:
 		node.visible = true
 		node.position = Vector3(p.x, y, p.y)
 		node.basis = Basis(Vector3.UP, -h - PI / 2.0)
-		var prev_v := float(node.get_meta("prev_v", rv_speed))
+		var prev_v: float = _rival_prev_v[k] if k < _rival_prev_v.size() and _rival_prev_v[k] >= 0.0 else rv_speed
 		var braking := delta > 0.001 and rv_speed > 0.2 and (prev_v - rv_speed) / delta > 1.5
-		node.set_meta("prev_v", rv_speed)
-		if delta > 0.0 and rv_speed > 0.01:
-			var wr := maxf(float(node.get("_wheel_radius")), 0.1)
-			var spin := rv_speed * delta / wr
-			for w in (node.get("wheels") as Array):
-				(w as Node3D).rotation.x = fmod((w as Node3D).rotation.x - spin, TAU)
-		node.call("set_lamps", night, braking) # headlamps, position lights and brake lamps like the player's
+		if k < _rival_prev_v.size():
+			_rival_prev_v[k] = rv_speed
+		var vis: CAR_VISUAL = node as CAR_VISUAL
+		if vis != null:
+			if delta > 0.0 and rv_speed > 0.01:
+				var wr := maxf(vis._wheel_radius, 0.1)
+				var spin := rv_speed * delta / wr
+				for w in vis.wheels:
+					w.rotation.x = fmod(w.rotation.x - spin, TAU)
+			vis.set_lamps(night, braking) # headlamps, position lights and brake lamps like the player's
 		if ef:
 			continue
 		# a drag's lanes: two cars' worth of circles, the player shoved out and the rival knocked across
@@ -2221,14 +2357,26 @@ func _update_street_name() -> void:
 	if hud != null and not drive.road.is_empty():
 		hud.set_street(street_label(map.road_name[int(drive.road.road)]))
 
+static func _is_road_code(s: String) -> bool:
+	var n := s.length()
+	if n < 2:
+		return false
+	var c0 := s.unicode_at(0)
+	if c0 != 65 and c0 != 83 and c0 != 68: # 'A', 'S', 'D'
+		return false
+	for i in range(1, n):
+		var c := s.unicode_at(i)
+		if c < 48 or c > 57:
+			return false
+	return true
+
 ## How a street is signed: "ul. Dworcowa", "Rondo NSZZ Solidarność", the S1, the DW933.
 static func street_label(name: String) -> String:
 	if name == "":
 		return ""
 	if name.is_valid_int():
 		return "DW" + name
-	var re := RegEx.create_from_string("^[ASD]?\\d+$")
-	if re.search(name):
+	if _is_road_code(name):
 		return name
 	for prefix in ["Rondo", "Plac", "Aleja", "Al.", "Osiedle", "os."]:
 		if name.begins_with(prefix):
@@ -2428,6 +2576,8 @@ func _toggle_car() -> void:
 ## The pause menu's CAR: the garage (Garage) over the paused world; a new car or paint is fitted when it closes.
 func _open_garage() -> Garage:
 	var g := Garage.open_in(self, CarCatalog.key_at(progress.car_class), _player_paint(), progress.fans, {"number": car_number})
+	set_garage_open(true)
+	g.tree_exited.connect(func() -> void: set_garage_open(false))
 	g.chosen.connect(func(key: String, _col: Color) -> void:
 		if key != CarCatalog.key_at(progress.car_class) and live and live.is_running():
 			_end_run("EVENT ABANDONED", "Car changed")
@@ -2606,16 +2756,31 @@ func _process(delta: float) -> void:
 	if not active or not built:
 		return
 	if cutscene:
+		if viewport.render_target_update_mode != SubViewport.UPDATE_ALWAYS:
+			viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+		_still_frames = 0
 		_update_cutscene(delta) # the trip abroad: no driving, no HUD
 		return
-	if paused or hud.map_open or _setup_open():
+	if paused or hud.map_open or _setup_open() or _garage_open:
 		_update_camera(delta)
 		if surface_fx:
 			surface_fx.silence(car_visual)
 		if builder and builder.festival:
 			builder.festival.silence()
 		hud.update_drive(drive.speed_kmh(), _gear_shown(), drive.car.rpm, drive.model.spec.limiter, Vector2(drive.car.x, drive.car.y), drive.car.heading, delta, drive.vz)
+		if camera != null and camera.global_transform.is_equal_approx(_still_cam_xform):
+			_still_frames += 1
+			if _still_frames >= 3 and viewport.render_target_update_mode != SubViewport.UPDATE_DISABLED:
+				viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		else:
+			_still_cam_xform = camera.global_transform if camera != null else Transform3D()
+			_still_frames = 0
+			if viewport.render_target_update_mode != SubViewport.UPDATE_ALWAYS:
+				viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 		return
+	if _still_frames > 0 or viewport.render_target_update_mode != SubViewport.UPDATE_ALWAYS:
+		_still_frames = 0
+		viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	nitro_on = false
 	_read_input(delta)
 	if live and live.holding(): # on the line until the lights go (handbrake: the auto box reverses on a held brake)
@@ -2624,21 +2789,39 @@ func _process(delta: float) -> void:
 		handbrake = 1.0
 	var slow := mods.has("bullet") and (drive.airborne or _drift_t > 0.3)
 	_time_rate = move_toward(_time_rate, CarMods.BULLET_RATE if slow else 1.0, delta * 3.0)
-	accumulator += minf(delta, 0.1) * _time_rate
+	var sim_dt := minf(delta, 0.1) * _time_rate
+	accumulator += sim_dt
+	_ai_acc += sim_dt
+	var roads_closed := _roads_closed()
 	var steps := 0
-	while accumulator >= TICK and steps < 24:
+	var sim_t0 := Time.get_ticks_usec()
+	while accumulator >= TICK and steps < 12:
 		_prev_pos = Vector3(drive.car.x, drive.z, drive.car.y)
 		_prev_heading = drive.car.heading
 		drive.step(TICK, throttle, brake, steer, shift_up, shift_down, handbrake)
 		shift_up = false
 		shift_down = false
-		if not _roads_closed():
-			traffic.step(TICK, drive)
-		train.step(TICK)
+		if not roads_closed:
+			traffic.step_contact(drive)
 		accumulator -= TICK
 		steps += 1
-	if steps >= 24:
+		if Time.get_ticks_usec() - sim_t0 >= 10000:
+			break
+	if accumulator >= TICK:
 		accumulator = 0.0
+	var ai_steps := 0
+	while _ai_acc >= AI_TICK and ai_steps < 6:
+		if not roads_closed:
+			traffic.step_ai(AI_TICK, drive)
+		train.step_ai(AI_TICK)
+		_ai_acc -= AI_TICK
+		ai_steps += 1
+	if ai_steps >= 6:
+		_ai_acc = 0.0
+	var ai_alpha := clampf(_ai_acc / AI_TICK, 0.0, 1.0)
+	if not roads_closed:
+		traffic.sync_visuals(ai_alpha)
+	train.sync_visuals(ai_alpha)
 	if drive.wants_respawn:
 		if not _reset_in_event():
 			hud.notify("BACK ON THE ROAD", "New wheel fitted" if drive.respawn_reason == "wheel" else "The Seicento doesn't swim", Color("#4aa3ff"))
@@ -2701,6 +2884,9 @@ func _sync_car(delta: float) -> void:
 	if mods.has("tiny"):
 		car_visual.basis = car_visual.basis * Basis.from_scale(Vector3.ONE * CarMods.TINY_SCALE)
 	car_visual.sync(drive.car, delta, 0.0, night, false)
+	if car_visual.has_method("set_ground_clearance"):
+		var ground_h := drive.support(drive.car.x, drive.car.y) if drive.airborne else drive.z
+		car_visual.set_ground_clearance(maxf(0.0, drive.z - ground_h))
 	if mods.has("rainbow"):
 		var before := int(_rainbow_t * 12.0)
 		_rainbow_t += delta
@@ -3093,6 +3279,9 @@ func _action_of(event: InputEvent) -> String:
 
 func _set_paused(on: bool) -> void:
 	paused = on
+	if not on and active and built and is_instance_valid(viewport):
+		_still_frames = 0
+		viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	hud.show_pause(on)
 	if on and live and live.is_running():
 		hud.set_pause_page("PAUSED", _pause_items())

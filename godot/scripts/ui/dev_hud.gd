@@ -20,6 +20,10 @@ var _filled := 0
 var _refresh_left := 0.0
 var _lines: PackedStringArray = []
 var _adapter := ""
+var _graph_points := PackedVector2Array()
+var _graph_colors := PackedColorArray()
+var _graph_indices := PackedInt32Array()
+var _graph_n := 0
 
 func _init() -> void:
 	name = "DevHud"
@@ -113,12 +117,45 @@ func _draw_graph(origin: Vector2) -> void:
 	_panel.draw_rect(Rect2(origin, GRAPH_SIZE), Color(0, 0, 0, 0.35))
 	var line_y := origin.y + GRAPH_SIZE.y * (1.0 - TARGET_MS / GRAPH_MAX_MS)
 	_panel.draw_line(Vector2(origin.x, line_y), Vector2(origin.x + GRAPH_SIZE.x, line_y), Color(CmrStyle.GREEN, 0.5), 1.0)
+	if _filled <= 0:
+		return
+	if _graph_n != _filled:
+		_graph_n = _filled
+		_graph_points.resize(_filled * 4)
+		_graph_colors.resize(_filled * 4)
+		_graph_indices.resize(_filled * 6)
+		for i in _filled:
+			var v := i * 4
+			var k := i * 6
+			_graph_indices[k] = v
+			_graph_indices[k + 1] = v + 1
+			_graph_indices[k + 2] = v + 2
+			_graph_indices[k + 3] = v
+			_graph_indices[k + 4] = v + 2
+			_graph_indices[k + 5] = v + 3
 	var bar := GRAPH_SIZE.x / HISTORY
+	var bw := maxf(bar, 1.0)
+	var base_y := origin.y + GRAPH_SIZE.y
+	var c_green := CmrStyle.GREEN
+	var c_amber := CmrStyle.AMBER
+	var c_red := CmrStyle.RED
 	for i in _filled:
 		var ms := _frames[posmod(_head - _filled + i, HISTORY)]
 		var h := GRAPH_SIZE.y * minf(ms / GRAPH_MAX_MS, 1.0)
-		var color := CmrStyle.GREEN if ms <= TARGET_MS else (CmrStyle.AMBER if ms <= TARGET_MS * 2.0 else CmrStyle.RED)
-		_panel.draw_rect(Rect2(origin.x + (HISTORY - _filled + i) * bar, origin.y + GRAPH_SIZE.y - h, maxf(bar, 1.0), h), color)
+		var color := c_green if ms <= TARGET_MS else (c_amber if ms <= TARGET_MS * 2.0 else c_red)
+		var x0 := origin.x + (HISTORY - _filled + i) * bar
+		var x1 := x0 + bw
+		var y0 := base_y - h
+		var v := i * 4
+		_graph_points[v] = Vector2(x0, y0)
+		_graph_points[v + 1] = Vector2(x1, y0)
+		_graph_points[v + 2] = Vector2(x1, base_y)
+		_graph_points[v + 3] = Vector2(x0, base_y)
+		_graph_colors[v] = color
+		_graph_colors[v + 1] = color
+		_graph_colors[v + 2] = color
+		_graph_colors[v + 3] = color
+	RenderingServer.canvas_item_add_triangle_array(_panel.get_canvas_item(), _graph_indices, _graph_points, _graph_colors)
 
 static func _thousands(n: int) -> String:
 	var s := str(n)

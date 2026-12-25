@@ -17,18 +17,38 @@ uniform float sheen = 1.0; // the lens's sun and sky highlights (specular and cl
 instance uniform float glow : instance_index(1) = 0.0;
 
 varying vec3 lp;
+varying vec3 ln;
 
 void vertex() {
 	lp = VERTEX;
+	ln = NORMAL;
 }
 
 void fragment() {
-	vec2 q = lp.xy * cell;
-	vec2 bump = vec2(sin(q.x * 6.2831 + lp.z * 40.0), sin(q.y * 6.2831));
+	vec3 n = normalize(NORMAL);
+	vec3 v = normalize(VIEW);
+	float nv = clamp(dot(n, v), 0.0, 1.0);
+	float fresnel = pow(1.0 - nv, 3.0);
+
+	// Blend rear (xy) and side-wrap (zy) projections by local normal X so wrapped corners don't stripe
+	float side = smoothstep(0.25, 0.75, abs(normalize(ln).x));
+	vec2 q_xy = lp.xy * cell;
+	vec2 q_zy = lp.zy * cell;
+	vec2 bump_xy = vec2(sin(q_xy.x * 6.28318 + lp.z * 40.0), sin(q_xy.y * 6.28318));
+	vec2 bump_zy = vec2(sin(q_zy.x * 6.28318 + lp.x * 40.0), sin(q_zy.y * 6.28318));
+	vec2 bump = mix(bump_xy, bump_zy, side);
 	float prism = 0.5 + 0.25 * (bump.x + bump.y); // 0..1 across a facet
-	float w = fwidth(q.x) + fwidth(q.y);
+	float w = mix(fwidth(q_xy.x) + fwidth(q_xy.y), fwidth(q_zy.x) + fwidth(q_zy.y), side);
 	float fade = 1.0 - smoothstep(0.5, 1.4, w);   // the pattern disappears with distance
-	NORMAL = normalize(NORMAL + vec3(bump * 0.1 * fade, 0.0));
+
+	// Subtle Fresnel-weighted prism normal breakup on the inner facets
+	vec2 fine_xy = vec2(cos(q_xy.x * 12.5664 - q_xy.y * 6.28318), sin(q_xy.y * 12.5664 + q_xy.x * 6.28318));
+	vec2 fine_zy = vec2(cos(q_zy.x * 12.5664 - q_zy.y * 6.28318), sin(q_zy.y * 12.5664 + q_zy.x * 6.28318));
+	vec2 total_xy = bump_xy * (0.10 + 0.06 * fresnel) + fine_xy * (0.045 * fresnel);
+	vec2 total_zy = bump_zy * (0.10 + 0.06 * fresnel) + fine_zy * (0.045 * fresnel);
+	vec3 local_bump = mix(vec3(total_xy, 0.0), vec3(0.0, total_zy.y, total_zy.x), side);
+	vec3 view_bump = mat3(VIEW_MATRIX) * (MODEL_NORMAL_MATRIX * local_bump);
+	NORMAL = normalize(n + view_bump * fade);
 	float inner = 0.8 + 0.2 * prism;
 	ALBEDO = tint * (0.8 + 0.4 * prism);
 	ALPHA = mix(alpha_off, alpha_lit, clamp(glow, 0.0, 1.0));

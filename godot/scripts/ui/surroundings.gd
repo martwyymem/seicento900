@@ -469,7 +469,7 @@ func _add_trees(parent: Node3D, mesh: Mesh, local: Transform3D, xfs: Array, tint
 	if TREE_VISIBLE[q] > 0.0:
 		mmi.visibility_range_end = TREE_VISIBLE[q]
 		mmi.visibility_range_end_margin = 100.0
-		mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+		mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_DISABLED
 	parent.add_child(mmi)
 	if species == "":
 		return
@@ -680,6 +680,7 @@ func _build_canopy(root: Node3D, inner: float) -> void:
 		var inst := MeshInstance3D.new()
 		inst.mesh = mesh
 		inst.material_override = mat
+		inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		inst.visibility_range_end = CANOPY_VISIBLE
 		inst.visibility_range_end_margin = 300.0
 		canopy.add_child(inst)
@@ -1212,6 +1213,7 @@ func _build_hedges(root: Node3D) -> void:
 	inst.name = "Hedges"
 	inst.mesh = st.commit()
 	inst.material_override = mat
+	inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	root.add_child(inst)
 
 # --------------------------------------------------------------------------------------------- landmarks
@@ -1815,5 +1817,5 @@ func _build_road_blockages(root: Node3D) -> void:
 		inst.mesh = am
 		inst.visibility_range_end = BLOCKAGE_VISIBLE
 		inst.visibility_range_end_margin = 60.0
-		inst.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+		inst.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_DISABLED
 		blockages_root.add_child(inst)

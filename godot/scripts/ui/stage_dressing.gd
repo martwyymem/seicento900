@@ -788,7 +788,7 @@ func _commit_spectators(xfs: Array, custom: Array) -> void:
 			mmi.extra_cull_margin = 2.0
 			mmi.visibility_range_end = SPEC_RANGE
 			mmi.visibility_range_end_margin = 20.0
-			mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+			mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_DISABLED
 			root.add_child(mmi)
 			ci += 1
 
@@ -813,7 +813,7 @@ func _add_furniture(part: String, xfs: Array[Transform3D], range_end: float, sha
 	inst.multimesh = mm
 	inst.visibility_range_end = range_end
 	inst.visibility_range_end_margin = 30.0
-	inst.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+	inst.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_DISABLED
 	if not shadows:
 		inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	root.add_child(inst)
@@ -847,6 +847,6 @@ func _add_chunked_furniture(part: String, xfs: Array[Transform3D], cell_size: fl
 		inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		inst.visibility_range_end = range_end
 		inst.visibility_range_end_margin = 20.0
-		inst.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+		inst.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_DISABLED
 		root.add_child(inst)
 		ci += 1

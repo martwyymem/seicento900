@@ -140,6 +140,8 @@ var gap := 0.0
 var cp_idx := -1
 var pos := 0
 var ring_i := 0 ## this car's place in Race._ring (the cars by distance round the lap), for traffic()
+var _order_key := 0.0 ## scratch for Race.update_order()
+var _order_idx := 0 ## fixed index in Race.cars, used to break order_key ties
 
 # ---- racecraft
 var overtake_d := 0.0

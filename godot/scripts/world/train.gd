@@ -30,6 +30,7 @@ var ys := PackedFloat32Array() ## rail top height at each point
 var cum := PackedFloat32Array() ## arc length at each point
 var total := 0.0
 var tail := 0.0 ## arc length of the unit's rear (lower-s) buffer
+var _prev_tail := 0.0 ## previous AI-tick tail for smooth per-frame interpolation
 var dir := 1.0 ## +1 runs towards the line's end, -1 back
 var v := 0.0
 var wait := 6.0
@@ -57,6 +58,7 @@ func _init(town: TownMap, parent: Node3D, b: TownBuilder) -> void:
 			_crossing_s.append([i, s])
 	# a visitor should meet it: it starts a few hundred metres short of the station and rolls in
 	tail = total * 0.35 if stop_s < 0.0 else clampf(stop_s - LENGTH * 0.5 - 450.0, 0.0, total - LENGTH)
+	_prev_tail = tail
 	for k in CARS:
 		var name := "TrainCar" if k == 1 else "TrainCab"
 		var inst := MeshInstance3D.new()
@@ -211,8 +213,14 @@ func _at(s: float) -> Vector3:
 	return Vector3(p.x, lerpf(ys[lo], ys[hi], t), p.y)
 
 func step(dt: float) -> void:
+	step_ai(dt)
+	sync_visuals(1.0)
+
+## Advances train kinematics, emergency braking, station stops, collision bounds and level crossings (30 Hz from OpenWorld).
+func step_ai(dt: float) -> void:
 	if pts.is_empty():
 		return
+	_prev_tail = tail
 	if map.train_hit > STRUCK_MIN and v > 0.5:
 		braking = true
 	map.train_hit = 0.0
@@ -248,12 +256,33 @@ func step(dt: float) -> void:
 				wait = STATION_WAIT
 				_stopped_here = true
 	tail = clampf(tail, 0.0, total - LENGTH)
-	_place()
+	_place_collision(tail)
 	_update_crossings()
 
+## Places the three EN57 cars' Node3Ds (and syncs collision bounds) once per rendered frame.
+func sync_visuals(alpha := 1.0) -> void:
+	if pts.is_empty():
+		return
+	_place_at(lerpf(_prev_tail, tail, clampf(alpha, 0.0, 1.0)))
+
 func _place() -> void:
+	_place_at(tail)
+
+func _place_collision(at_tail: float) -> void:
 	for k in CARS:
-		var c := tail + CAR_PITCH * (k + 0.5)
+		var c := at_tail + CAR_PITCH * (k + 0.5)
+		var a := _at(c - BOGIE)
+		var b := _at(c + BOGIE)
+		var mid := (a + b) * 0.5
+		var fwd := (b - a).normalized()
+		if fwd.length() < 0.5:
+			fwd = Vector3.FORWARD
+		var f2 := Vector2(fwd.x, fwd.z).normalized()
+		map.trains[k] = [Vector2(mid.x, mid.z), atan2(f2.y, f2.x), CAR_PITCH * 0.5, HALF_W, mid.y, f2 * v * dir]
+
+func _place_at(at_tail: float) -> void:
+	for k in CARS:
+		var c := at_tail + CAR_PITCH * (k + 0.5)
 		var a := _at(c - BOGIE)
 		var b := _at(c + BOGIE)
 		var mid := (a + b) * 0.5

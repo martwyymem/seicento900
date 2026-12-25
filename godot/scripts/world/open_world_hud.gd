@@ -91,6 +91,12 @@ var chain_title: Label
 var live_title: Label ## a live event's clock or score, over the skill chain (OpenWorld._update_live)
 var live_line: Label
 var _live_color := Color.WHITE
+var _live_plate_color := Color(-1.0, -1.0, -1.0, -1.0)
+var _live_title_color := Color(-1.0, -1.0, -1.0, -1.0)
+var _live_countdown := false
+var _live_chain_half := 320.0
+var _live_plate_bucket := -1
+var _live_plate_sync_t := -1.0
 var chain_points: Label
 var banners: VBoxContainer
 var card: PanelContainer
@@ -130,12 +136,37 @@ var _fans_shown := 0.0
 var _fans_t := 99.0 ## s since the last gain
 var _card_t := 0.0 ## s the card stays up
 var _card_a := 0.0 ## its fade, 0..1
+var _fans_ly := 42.0 ## cached top Y of the fans card for slide-only ticks without full _layout()
+var _fans_stats_h := 104.0
 var _street := ""
 var _street_t := 0.0
 var _area_t := 0.0
 var _area_hold := false ## an overhead arch is on screen behind the banner (OpenWorld._update_area_hold): the banner waits
 var _area_hide := 0.0 ## the banner's fade for that, 0 shown .. 1 hidden
 var _clock := 0.0
+var _route_ver := 0
+var _markers_ver := 0
+var _satnav_dirty := true
+var _satnav_qx := 0
+var _satnav_qy := 0
+var _satnav_qh := 0
+var _satnav_qr := 0
+var _satnav_route_ver := -1
+var _satnav_markers_ver := -1
+var _satnav_u_pos := Vector2(INF, INF)
+var _satnav_u_heading := INF
+var _satnav_u_radius := -1.0
+var _big_dirty := true
+var _big_u_centre := Vector2(INF, INF)
+var _big_u_radius := -1.0
+var _big_u_aspect := -1.0
+var _big_car_pos := Vector2(INF, INF)
+var _big_car_heading := INF
+var _big_route_ver := -1
+var _big_sel := -1
+var _tri_pts := PackedVector2Array()
+var _tri_cols := PackedColorArray()
+var _tri_idx := PackedInt32Array()
 
 func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -582,54 +613,130 @@ func update_drive(kmh: float, g: int, r: float, r_max: float, pos: Vector2, head
 	rpm_max = r_max
 	car_pos = pos
 	car_heading = heading
-	# zoom out with speed, as a satnav does
-	var radius := lerpf(170.0, 330.0, clampf(kmh / 120.0, 0.0, 1.0))
-	minimap_mat.set_shader_parameter("centre", pos)
-	minimap_mat.set_shader_parameter("heading", heading)
-	minimap_mat.set_shader_parameter("radius_m", radius)
-	overlay.set_meta("radius", radius)
-	overlay.queue_redraw()
-	_sync_speedo()
 	if map_open:
-		map_tick(dt)
-		big_overlay.queue_redraw()
-	_street_t = maxf(0.0, _street_t - dt)
+		if map_tick(dt):
+			big_overlay.queue_redraw()
+	else:
+		# zoom out with speed, as a satnav does; skip shader writes & overlay redraw when stationary/unchanged
+		var radius := lerpf(170.0, 330.0, clampf(kmh / 120.0, 0.0, 1.0))
+		var qx := roundi(pos.x * 4.0)
+		var qy := roundi(pos.y * 4.0)
+		var qh := roundi(heading * 400.0)
+		var qr := roundi(radius * 4.0)
+		if _satnav_dirty or qx != _satnav_qx or qy != _satnav_qy or qh != _satnav_qh or qr != _satnav_qr \
+				or _route_ver != _satnav_route_ver or _markers_ver != _satnav_markers_ver:
+			_satnav_dirty = false
+			_satnav_qx = qx
+			_satnav_qy = qy
+			_satnav_qh = qh
+			_satnav_qr = qr
+			_satnav_route_ver = _route_ver
+			_satnav_markers_ver = _markers_ver
+			if pos != _satnav_u_pos:
+				_satnav_u_pos = pos
+				minimap_mat.set_shader_parameter("centre", pos)
+			if heading != _satnav_u_heading:
+				_satnav_u_heading = heading
+				minimap_mat.set_shader_parameter("heading", heading)
+			if radius != _satnav_u_radius:
+				_satnav_u_radius = radius
+				minimap_mat.set_shader_parameter("radius_m", radius)
+				overlay.set_meta("radius", radius)
+			overlay.queue_redraw()
+	_sync_speedo()
+	if _street_t > 0.0:
+		_street_t = maxf(0.0, _street_t - dt)
 	# bright for the first seconds on a new street, then a calm 70% (it used to fade to 10%: unreadable)
-	street_label.modulate.a = 0.7 + clampf(_street_t, 0.0, 1.0) * 0.3 if _street != "" else 0.0
-	street_plate.modulate.a = street_label.modulate.a
+	var street_a := 0.7 + clampf(_street_t, 0.0, 1.0) * 0.3 if _street != "" else 0.0
+	if street_label.modulate.a != street_a:
+		street_label.modulate.a = street_a
+	if street_plate.modulate.a != street_a:
+		street_plate.modulate.a = street_a
 	if _area_t > 0.0:
-		_area_t -= dt
-		area_label.modulate.a = clampf(minf(_area_t, 3.2 - _area_t) * 2.0, 0.0, 1.0)
-	_area_hide = move_toward(_area_hide, 1.0 if _area_hold else 0.0, dt * 5.0)
-	area_label.self_modulate.a = 1.0 - _area_hide # (self_modulate: the layout reads modulate.a to know the banner is up)
+		_area_t = maxf(0.0, _area_t - dt)
+		var area_a := clampf(minf(_area_t, 3.2 - _area_t) * 2.0, 0.0, 1.0)
+		if area_label.modulate.a != area_a:
+			area_label.modulate.a = area_a
+	var want_hide := 1.0 if _area_hold else 0.0
+	if _area_hide != want_hide:
+		_area_hide = move_toward(_area_hide, want_hide, dt * 5.0)
+		var area_sa := 1.0 - _area_hide # (self_modulate: the layout reads modulate.a to know the banner is up)
+		if area_label.self_modulate.a != area_sa:
+			area_label.self_modulate.a = area_sa
 	_fit_card()
 	_tick_fans(dt)
 	_update_motion(kmh, pos, heading, dt, vz)
 
+## Updates only the sliding fans card and notices Y without running full _layout().
+func _apply_fans_slide() -> void:
+	var card_ease := _card_a * _card_a * (3.0 - 2.0 * _card_a)
+	var slide := -(1.0 - card_ease) * 60.0 * _ui_s
+	var sx := _inset.x + slide
+	var sb_pos := Vector2(sx + 14.0, _fans_ly + 8.0)
+	if stats_box.position != sb_pos:
+		stats_box.position = sb_pos
+	if is_instance_valid(stats_plate):
+		var sp_pos := Vector2(sx, _fans_ly)
+		if stats_plate.position != sp_pos:
+			stats_plate.position = sp_pos
+		if stats_plate.modulate.a != card_ease:
+			stats_plate.modulate.a = card_ease
+	if stats_box.modulate.a != card_ease:
+		stats_box.modulate.a = card_ease
+	var vis := _card_a > 0.001
+	if stats_box.visible != vis:
+		stats_box.visible = vis
+	if is_instance_valid(stats_plate) and stats_plate.visible != vis:
+		stats_plate.visible = vis
+	var bpos := Vector2(_inset.x, lerpf(_fans_ly, _fans_ly + _fans_stats_h + 28.0, card_ease))
+	if banners.position != bpos:
+		banners.position = bpos
+		if banners.get_child_count() > 1:
+			_trim_banners()
+
 ## The fans card's count-up, pulse, "+N" flash and slide (see FANS_SHOW).
 func _tick_fans(dt: float) -> void:
+	var want := 1.0 if _card_t > 0.0 or map_open or (pause_panel != null and pause_panel.visible) else 0.0
+	if _card_a == 0.0 and want == 0.0 and _fans_t > FANS_SHOW + 0.5 and (_fans_target < 0 or roundi(_fans_shown) == _fans_target):
+		return
 	_fans_t += dt
-	_card_t = maxf(0.0, _card_t - dt)
+	if _card_t > 0.0:
+		_card_t = maxf(0.0, _card_t - dt)
 	if _fans_target >= 0 and _fans_t < FANS_COUNT:
 		var k := 1.0 - pow(1.0 - _fans_t / FANS_COUNT, 3.0)
 		_fans_shown = lerpf(_fans_from, _fans_target, k)
-		fans_label.text = "%s FANS" % _thousands(roundi(_fans_shown))
+		var ftxt := "%s FANS" % _thousands(roundi(_fans_shown))
+		if fans_label.text != ftxt:
+			fans_label.text = ftxt
 	elif _fans_target >= 0 and roundi(_fans_shown) != _fans_target:
 		_fans_shown = _fans_target
 		fans_label.text = "%s FANS" % _thousands(_fans_target)
-	# a pulse as it starts counting and a smaller one as it lands
-	var pulse := 0.12 * maxf(0.0, 1.0 - _fans_t / 0.3) + 0.06 * maxf(0.0, 1.0 - absf(_fans_t - FANS_COUNT) / 0.15)
-	fans_label.pivot_offset = Vector2(0.0, fans_label.size.y * 0.5)
-	fans_label.scale = Vector2.ONE * (1.0 + pulse)
-	fans_label.modulate = Color.WHITE.lerp(HudLayout.neon_boost(), clampf(pulse * 4.0, 0.0, 1.0))
-	fans_gain.modulate.a = clampf(minf(_fans_t / 0.12, (FANS_SHOW - 1.0 - _fans_t) / 0.5), 0.0, 1.0)
-	fans_gain.scale = Vector2.ONE * (1.0 + 0.5 * maxf(0.0, 1.0 - _fans_t / 0.2))
-	fans_gain.pivot_offset = Vector2(0.0, fans_gain.size.y * 0.5)
-	var want := 1.0 if _card_t > 0.0 or map_open or (pause_panel != null and pause_panel.visible) else 0.0
+	# a pulse as it starts counting and a smaller one as it lands (skip once settled)
+	if _fans_t <= FANS_SHOW + 0.5:
+		var pulse := 0.12 * maxf(0.0, 1.0 - _fans_t / 0.3) + 0.06 * maxf(0.0, 1.0 - absf(_fans_t - FANS_COUNT) / 0.15)
+		var fpivot := Vector2(0.0, fans_label.size.y * 0.5)
+		if fans_label.pivot_offset != fpivot:
+			fans_label.pivot_offset = fpivot
+		var fscale := Vector2.ONE * (1.0 + pulse)
+		if fans_label.scale != fscale:
+			fans_label.scale = fscale
+		var fmod := Color.WHITE.lerp(HudLayout.neon_boost(), clampf(pulse * 4.0, 0.0, 1.0))
+		if fans_label.modulate != fmod:
+			fans_label.modulate = fmod
+		var ga := clampf(minf(_fans_t / 0.12, (FANS_SHOW - 1.0 - _fans_t) / 0.5), 0.0, 1.0)
+		if fans_gain.modulate.a != ga:
+			fans_gain.modulate.a = ga
+		var gscale := Vector2.ONE * (1.0 + 0.5 * maxf(0.0, 1.0 - _fans_t / 0.2))
+		if fans_gain.scale != gscale:
+			fans_gain.scale = gscale
+		var gpivot := Vector2(0.0, fans_gain.size.y * 0.5)
+		if fans_gain.pivot_offset != gpivot:
+			fans_gain.pivot_offset = gpivot
+	want = 1.0 if _card_t > 0.0 or map_open or (pause_panel != null and pause_panel.visible) else 0.0
 	var was := _card_a
 	_card_a = move_toward(_card_a, want, dt * (6.0 if want > _card_a else 2.5))
 	if _card_a != was:
-		_layout()
+		_apply_fans_slide()
 
 func _update_motion(kmh: float, pos: Vector2, heading: float, dt: float, vz: float) -> void:
 	if map_open or (pause_panel != null and pause_panel.visible):
@@ -641,28 +748,56 @@ func _update_motion(kmh: float, pos: Vector2, heading: float, dt: float, vz: flo
 
 func _apply_motion() -> void:
 	if speedo_group:
-		speedo_group.position = _motion.dash_offset
+		if speedo_group.position != _motion.dash_offset:
+			speedo_group.position = _motion.dash_offset
 	if speedo:
-		speedo.pivot_offset = speedo.size * 0.5
-		speedo.rotation = _motion.dash_rot
-		speedo.scale = _motion.dash_scale
+		var spivot := speedo.size * 0.5
+		if speedo.pivot_offset != spivot:
+			speedo.pivot_offset = spivot
+		if speedo.rotation != _motion.dash_rot:
+			speedo.rotation = _motion.dash_rot
+		if speedo.scale != _motion.dash_scale:
+			speedo.scale = _motion.dash_scale
 		speedo.set_tilt(_motion.dash_skew)
 	if corners_group:
-		corners_group.position = _motion.corner_offset
+		if corners_group.position != _motion.corner_offset:
+			corners_group.position = _motion.corner_offset
 	var crot := _motion.corner_rot
 	for c in _corner_panels:
-		c.pivot_offset = c.size * 0.5
-		c.rotation = crot
+		var pivot := c.size * 0.5
+		if c.pivot_offset != pivot:
+			c.pivot_offset = pivot
+		if c.rotation != crot:
+			c.rotation = crot
 
-var _stats_key := ""
+var _stats_key := "":
+	set(v):
+		_stats_key = v
+		if v == "":
+			_stats_valid = false
+var _stats_valid := false
+var _stats_fans := -1
+var _stats_roads_found := -1
+var _stats_roads_total := -1
+var _stats_hour := -1
+var _stats_minute := -1
+var _stats_weather := ""
 
 ## Called every frame; the texts and the (costly) _layout() only run when something shown changed.
 func set_stats(fans: int, roads_found: int, roads_total: int, hour: float, weather_word: String = "") -> void:
+	var h := int(hour) % 24
 	var minute := int(fmod(hour, 1.0) * 60.0)
-	var key := "%d|%d|%d|%d|%d|%s" % [fans, roads_found, roads_total, int(hour) % 24, minute, weather_word]
-	if key == _stats_key and _fans_target >= 0:
+	if _stats_valid and _fans_target >= 0 and fans == _stats_fans and roads_found == _stats_roads_found \
+			and roads_total == _stats_roads_total and h == _stats_hour and minute == _stats_minute \
+			and weather_word == _stats_weather:
 		return
-	_stats_key = key
+	_stats_valid = true
+	_stats_fans = fans
+	_stats_roads_found = roads_found
+	_stats_roads_total = roads_total
+	_stats_hour = h
+	_stats_minute = minute
+	_stats_weather = weather_word
 	if _fans_target < 0:
 		_fans_shown = fans # the session's first figure: shown for a moment as you arrive, not counted up
 		_card_t = FANS_SHOW
@@ -680,7 +815,6 @@ func set_stats(fans: int, roads_found: int, roads_total: int, hour: float, weath
 	var left := FanLevels.to_next(fans)
 	level_label.text = "LEVEL %d · %s%s" % [lv, FanLevels.title(lv).to_upper(), "" if left < 0 else "  ·  %s TO NEXT" % _thousands(left)]
 	roads_label.text = "ROADS DRIVEN  %d / %d" % [roads_found, roads_total]
-	var h := int(hour) % 24
 	clock_label.text = "%02d:%02d" % [h, minute] + ("  ·  " + weather_word if weather_word != "" else "")
 	_layout()
 
@@ -760,22 +894,13 @@ func _layout() -> void:
 		objective_plate.size = Vector2(obj_w, obj_h)
 		ly += obj_h + 10.0
 	# top-left stats box & slanted neon plate behind it
-	stats_box.position = Vector2(mx + 14.0, ly + 8.0)
 	var stats_min := stats_box.get_combined_minimum_size()
 	var stats_w := maxf(240.0 * s, stats_min.x)
 	var stats_h := maxf(104.0 * s, stats_min.y)
+	_fans_ly = ly
+	_fans_stats_h = stats_h
 	if is_instance_valid(stats_plate):
-		stats_plate.position = Vector2(mx, ly)
 		stats_plate.size = Vector2(stats_w + 26.0, stats_h + 16.0)
-	# hidden while driving (see FANS_SHOW): it slides in from the left as it fades up
-	var card_ease := _card_a * _card_a * (3.0 - 2.0 * _card_a)
-	var slide := -(1.0 - card_ease) * 60.0 * s
-	stats_box.position.x += slide
-	stats_plate.position.x += slide
-	stats_box.modulate.a = card_ease
-	stats_plate.modulate.a = card_ease
-	stats_box.visible = _card_a > 0.001
-	stats_plate.visible = stats_box.visible
 	# top-right standings tower
 	var tw := roundf(TOWER_W * s)
 	var th := roundf(TOWER_HEADER * s) + maxi(1, _standings.size()) * roundf((TOWER_ROW + 3.0) * s) + 8.0
@@ -787,9 +912,9 @@ func _layout() -> void:
 	var bw := minf(roundf(BANNERS_W * s), maxf(300.0, floorf(W * 0.34)))
 	var cw := minf(roundf(CARD_W * s), maxf(320.0, floorf(W * 0.34)))
 	# the notices sit under the fans card while it shows and move up into its place when it goes
-	banners.position = Vector2(mx, lerpf(ly, ly + stats_h + 28.0, card_ease))
 	banners.custom_minimum_size.x = bw
 	banners.size = Vector2(bw, 0.0) # height back to what the stack needs (a Control only grows on its own)
+	_apply_fans_slide()
 	card.offset_left = -mx - cw
 	card.offset_right = -mx
 	card.offset_top = my + roundf(108.0 * s)
@@ -812,6 +937,7 @@ func _layout() -> void:
 	# top-centre skill chain & live event readout between stats and right column
 	var right_top_w := tw if tower.visible else (cw if card.visible else 0.0)
 	var chain_half := clampf(minf(cx - (mx + maxf(stats_w, obj_w) + 38.0), (W - mx - right_top_w - 16.0) - cx), 150.0, 320.0)
+	_live_chain_half = chain_half
 	chain_box.offset_left = -chain_half
 	chain_box.offset_right = chain_half
 	# below the rear-view mirror when it shows (it sits top centre, RearMirror.screen_bottom)
@@ -863,21 +989,33 @@ func _sync_live_plate(chain_half: float) -> void:
 		content_h += sep * (vis_n - 1)
 	var pw := clampf(content_w + 52.0, 200.0, chain_half * 2.0)
 	var ph := maxf(46.0, content_h + 16.0)
-	live_plate.offset_left = -pw * 0.5
-	live_plate.offset_right = pw * 0.5
-	live_plate.offset_top = chain_box.offset_top - 6.0
-	live_plate.offset_bottom = chain_box.offset_top + ph - 6.0
+	var ol := -pw * 0.5
+	var orr := pw * 0.5
+	var ot := chain_box.offset_top - 6.0
+	var ob := chain_box.offset_top + ph - 6.0
+	if absf(live_plate.offset_left - ol) > 0.5 or absf(live_plate.offset_right - orr) > 0.5 \
+			or absf(live_plate.offset_top - ot) > 0.5 or absf(live_plate.offset_bottom - ob) > 0.5:
+		live_plate.offset_left = ol
+		live_plate.offset_right = orr
+		live_plate.offset_top = ot
+		live_plate.offset_bottom = ob
 
 ## Shrinks a label's font inside a VBoxContainer without touching its offsets (the container owns its width).
 func _fit_vbox_label(l: Label, max_w: float, hi: int, lo: int) -> void:
-	l.clip_text = true
-	l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	if not l.clip_text:
+		l.clip_text = true
+	if l.text_overrun_behavior != TextServer.OVERRUN_TRIM_ELLIPSIS:
+		l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	var f := l.get_theme_font("font")
 	var fs := hi
-	while fs > lo and f.get_string_size(l.text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x + l.get_theme_constant("outline_size") > max_w:
+	var outline := l.get_theme_constant("outline_size")
+	while fs > lo and f.get_string_size(l.text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x + outline > max_w:
 		fs -= 2
-	l.add_theme_font_size_override("font_size", fs)
-	l.add_theme_constant_override("outline_size", clampi(fs / 8, 2, 5))
+	if l.get_theme_font_size("font_size") != fs:
+		l.add_theme_font_size_override("font_size", fs)
+	var want_out := clampi(fs / 8, 2, 5)
+	if outline != want_out:
+		l.add_theme_constant_override("outline_size", want_out)
 
 func _line_h(l: Label) -> float:
 	return ceilf(l.get_theme_font("font").get_height(l.get_theme_font_size("font_size")))
@@ -897,16 +1035,24 @@ func _fit_card() -> void:
 ## Centres l in a band half wide and shrinks its font (down to lo) until the text fits.
 func _fit_label(l: Label, half: float, hi: int, lo: int) -> void:
 	half = maxf(80.0, half)
-	l.offset_left = -half
-	l.offset_right = half
-	l.clip_text = true
-	l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	if l.offset_left != -half:
+		l.offset_left = -half
+	if l.offset_right != half:
+		l.offset_right = half
+	if not l.clip_text:
+		l.clip_text = true
+	if l.text_overrun_behavior != TextServer.OVERRUN_TRIM_ELLIPSIS:
+		l.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	var f := l.get_theme_font("font")
 	var fs := hi
-	while fs > lo and f.get_string_size(l.text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x + l.get_theme_constant("outline_size") > half * 2.0:
+	var outline := l.get_theme_constant("outline_size")
+	while fs > lo and f.get_string_size(l.text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x + outline > half * 2.0:
 		fs -= 2
-	l.add_theme_font_size_override("font_size", fs)
-	l.add_theme_constant_override("outline_size", clampi(fs / 7, 2, 6))
+	if l.get_theme_font_size("font_size") != fs:
+		l.add_theme_font_size_override("font_size", fs)
+	var want_out := clampi(fs / 7, 2, 6)
+	if outline != want_out:
+		l.add_theme_constant_override("outline_size", want_out)
 
 func set_chain(points: int, label: String) -> void:
 	if points <= 0:
@@ -930,22 +1076,50 @@ func set_chain(points: int, label: String) -> void:
 ## A run's two lines at the top centre (live event or mission: position and clock, or score; then checkpoints or
 ## sectors, distance and the gap); "" hides them.
 func set_live(title: String, line: String, color: Color) -> void:
-	if live_title.text == title and live_line.text == line:
+	if live_title.text == title and live_line.text == line and color == _live_color:
 		return
-	var shown := live_title.visible
+	var was_shown := live_title.visible
+	var was_line_shown := live_line.visible
+	var was_countdown := _live_countdown
+	var is_shown := title != ""
+	var is_line_shown := line != ""
+	var is_countdown := is_shown and title.is_valid_int()
 	_live_color = color
-	live_title.text = title
-	live_line.text = line
-	var bright := color.lightened(0.28)
-	live_title.add_theme_color_override("font_color", bright)
-	# a countdown's number is drawn big, as the lights would be
-	live_title.add_theme_font_size_override("font_size", roundi(104.0 * _ui_s) if title.is_valid_int() else roundi(38.0 * _ui_s))
-	live_title.visible = title != ""
-	live_line.visible = line != ""
-	if is_instance_valid(live_plate):
-		live_plate.add_theme_stylebox_override("panel", _live_plate_box(color if title != "" else HudLayout.neon_primary()))
-	if shown != live_title.visible or title != "":
+	if live_title.text != title:
+		live_title.text = title
+	if live_line.text != line:
+		live_line.text = line
+	if color != _live_title_color:
+		_live_title_color = color
+		live_title.add_theme_color_override("font_color", color.lightened(0.28))
+	if live_title.visible != is_shown:
+		live_title.visible = is_shown
+	if live_line.visible != is_line_shown:
+		live_line.visible = is_line_shown
+	if is_countdown != was_countdown or (is_shown and not was_shown):
+		_live_countdown = is_countdown
+		# a countdown's number is drawn big, as the lights would be
+		live_title.add_theme_font_size_override("font_size", roundi(104.0 * _ui_s) if is_countdown else roundi(38.0 * _ui_s))
+	else:
+		_live_countdown = is_countdown
+	var want_plate_col := color if is_shown else HudLayout.neon_primary()
+	if is_instance_valid(live_plate) and want_plate_col != _live_plate_color:
+		_live_plate_color = want_plate_col
+		live_plate.add_theme_stylebox_override("panel", _live_plate_box(want_plate_col))
+	if was_shown != is_shown or was_line_shown != is_line_shown or was_countdown != is_countdown:
+		_live_plate_bucket = -1
 		_layout()
+	elif is_shown and not is_countdown:
+		# Live clock / distance updates every frame: skip full _layout(), only re-fit the plate when width bucket changes or ~10 Hz
+		var bucket := maxi(title.length(), line.length()) / 2
+		if bucket != _live_plate_bucket or _clock - _live_plate_sync_t >= 0.10:
+			_live_plate_bucket = bucket
+			_live_plate_sync_t = _clock
+			var inner_w := maxf(160.0, _live_chain_half * 2.0 - 32.0)
+			_fit_vbox_label(live_title, inner_w, maxi(22, roundi(36.0 * _ui_s)), 20)
+			if live_line.visible:
+				_fit_vbox_label(live_line, inner_w, maxi(14, roundi(19.0 * _ui_s)), 13)
+			_sync_live_plate(_live_chain_half)
 
 var _brake_cue: Label = null
 
@@ -969,18 +1143,40 @@ func set_brake_cue(on: bool) -> void:
 	_brake_cue.visible = true
 	_brake_cue.modulate.a = 1.0 if int(Time.get_ticks_msec() / 125) % 2 == 0 else 0.7
 
+static func _standings_same(a: Array, b: Array) -> bool:
+	if a.size() != b.size():
+		return false
+	for i in a.size():
+		var ra: Dictionary = a[i]
+		var rb: Dictionary = b[i]
+		if bool(ra.get("player", false)) != bool(rb.get("player", false)):
+			return false
+		if bool(ra.get("out", false)) != bool(rb.get("out", false)):
+			return false
+		if int(ra.get("number", 0)) != int(rb.get("number", 0)):
+			return false
+		if String(ra.get("name", "")) != String(rb.get("name", "")):
+			return false
+		if String(ra.get("gap", "")) != String(rb.get("gap", "")):
+			return false
+	return true
+
 ## The running order of a race on the map (EventField / StreetRivals standings rows), [] hides it.
 func set_standings(rows: Array, color: Color) -> void:
 	if rows.is_empty() and _standings.is_empty():
+		return
+	var want_vis := not rows.is_empty() and not map_open
+	if want_vis == tower.visible and color == _standings_color and _standings_same(rows, _standings):
 		return
 	var was_vis := tower.visible
 	var old_n := _standings.size()
 	_standings = rows
 	_standings_color = color
-	tower.visible = not rows.is_empty() and not map_open
+	tower.visible = want_vis
 	if was_vis != tower.visible or old_n != rows.size():
 		_layout()
-	tower.queue_redraw()
+	if tower.visible:
+		tower.queue_redraw()
 
 func _draw_tower() -> void:
 	if _standings.is_empty():
@@ -988,6 +1184,7 @@ func _draw_tower() -> void:
 	var s := _ui_s
 	var W := tower.size.x if tower.size.x > 1.0 else roundf(TOWER_W * s)
 	var row_h := roundf(TOWER_ROW * s)
+	var row_step := row_h + roundf(3.0 * s)
 	var header_h := roundf(TOWER_HEADER * s)
 	var font := CmrStyle.font(800)
 	var bold := HudLayout.italic_font(900, -0.14)
@@ -1001,8 +1198,37 @@ func _draw_tower() -> void:
 		if bool((_standings[i] as Dictionary).get("player", false)):
 			my_pos = i + 1
 			break
+	# Batch header neon panel + all row quads/bars/frames into one triangle array draw call
 	var hdr := Rect2(0.0, 0.0, W, header_h - 6.0 * s)
-	HudLayout.draw_neon_panel(tower, hdr, accent, 0.86, 6.0 * s, true)
+	_tri_rect(hdr.grow(5.0), Color(accent, 0.10 * 0.86))
+	_tri_rect(hdr.grow(2.5), Color(accent, 0.20 * 0.86))
+	_tri_rect(hdr, HudLayout.glass_plate(0.86))
+	_tri_rect(Rect2(hdr.position, Vector2(hdr.size.x, minf(hdr.size.y * 0.45, 22.0))), Color(accent, 0.07 * 0.86))
+	_tri_frame(hdr, Color(accent, 0.72 * 0.86), 1.5)
+	var bar_w := 6.0 * s
+	_tri_rect(Rect2(hdr.position.x - 1.5, hdr.position.y, bar_w + 3.0, hdr.size.y), Color(accent, 0.30 * 0.86))
+	_tri_rect(Rect2(hdr.position, Vector2(bar_w, hdr.size.y)), Color(accent, 0.98))
+
+	var y := header_h
+	for i in _standings.size():
+		var row: Dictionary = _standings[i]
+		var me := bool(row.get("player", false))
+		var out := bool(row.get("out", false)) or String(row.get("gap", "")) == "OUT"
+		var fade := 0.5 if out else 1.0
+		var r := Rect2(0.0, y, W, row_h)
+		if me:
+			_tri_rect(r.grow(3.0 * s), Color(accent, 0.28 * fade))
+			_tri_rect(r, Color(accent.lerp(cyan, 0.25), 0.95 * fade))
+			_tri_rect(Rect2(0.0, y, 7.0 * s, row_h), Color(1.0, 1.0, 1.0, fade))
+			_tri_frame(r, Color(1.0, 1.0, 1.0, 0.85 * fade), 1.5)
+		else:
+			_tri_rect(r, HudLayout.glass_plate(0.84 * fade))
+			_tri_rect(Rect2(0.0, y, 4.5 * s, row_h), Color(accent, 0.92 * fade))
+			_tri_frame(r, Color(accent, 0.30 * fade), 1.0)
+		y += row_step
+	_tri_flush(tower)
+
+	# Grouped text passes after geometry: digits -> bold -> font so glyphs batch cleanly
 	var pos_str := "P%d" % my_pos
 	var tot_str := "/ %d" % _standings.size()
 	var pos_fs := maxi(16, roundi(38.0 * s))
@@ -1014,37 +1240,38 @@ func _draw_tower() -> void:
 	tower.draw_string(bold, Vector2(22.0 * s + pw, header_h - 16.0 * s), tot_str, HORIZONTAL_ALIGNMENT_LEFT, -1, tot_fs, Color(cyan.lightened(0.35), 0.95))
 	tower.draw_string(bold, Vector2(0.0, header_h - 19.0 * s), "STANDINGS", HORIZONTAL_ALIGNMENT_RIGHT, W - 12.0 * s, maxi(10, roundi(12.0 * s)), Color(1.0, 1.0, 1.0, 0.85))
 
-	var y := header_h
+	var fs_rank := maxi(11, roundi(16.0 * s))
+	var fs_body := maxi(11, roundi(15.0 * s))
+	var name_w := W - 46.0 * s - 88.0 * s
+	var plain_draws: Array = []
+	y = header_h
 	for i in _standings.size():
 		var row: Dictionary = _standings[i]
 		var me := bool(row.get("player", false))
 		var out := bool(row.get("out", false)) or String(row.get("gap", "")) == "OUT"
 		var fade := 0.5 if out else 1.0
-		var r := Rect2(0.0, y, W, row_h)
-		if me:
-			# Glowing neon player highlight row with bold bright left bar
-			tower.draw_rect(r.grow(3.0 * s), Color(accent, 0.28 * fade))
-			tower.draw_rect(r, Color(accent.lerp(cyan, 0.25), 0.95 * fade))
-			tower.draw_rect(Rect2(0.0, y, 7.0 * s, row_h), Color(1.0, 1.0, 1.0, fade))
-			tower.draw_rect(r, Color(1.0, 1.0, 1.0, 0.85 * fade), false, 1.5)
-		else:
-			tower.draw_rect(r, HudLayout.glass_plate(0.84 * fade))
-			tower.draw_rect(Rect2(0.0, y, 4.5 * s, row_h), Color(accent, 0.92 * fade))
-			tower.draw_rect(r, Color(accent, 0.30 * fade), false, 1.0)
 		var ink := Color(0.03, 0.04, 0.08, fade) if me else Color(Color.WHITE, fade)
 		var base := y + row_h * 0.72
-		tower.draw_string(bold, Vector2(10.0 * s, base), str(i + 1), HORIZONTAL_ALIGNMENT_RIGHT, 26.0 * s, maxi(11, roundi(16.0 * s)), ink)
+		tower.draw_string(bold, Vector2(10.0 * s, base), str(i + 1), HORIZONTAL_ALIGNMENT_RIGHT, 26.0 * s, fs_rank, ink)
 		var nm := String(row.get("name", ""))
 		nm = nm if me else nm.split(" ")[-1]
 		var num := int(row.get("number", 0))
 		var label := nm.to_upper() if num <= 0 else "%s  #%d" % [nm.to_upper(), num]
-		tower.draw_string(bold if me else font, Vector2(46.0 * s, base), label, HORIZONTAL_ALIGNMENT_LEFT, W - 46.0 * s - 88.0 * s, maxi(11, roundi(15.0 * s)), ink)
+		if me:
+			tower.draw_string(bold, Vector2(46.0 * s, base), label, HORIZONTAL_ALIGNMENT_LEFT, name_w, fs_body, ink)
+		else:
+			plain_draws.append([Vector2(46.0 * s, base), label, HORIZONTAL_ALIGNMENT_LEFT, name_w, ink])
 		var gap := String(row.get("gap", ""))
 		if i == 0 and gap == "":
 			gap = "LEADER"
 		var gap_col := ink if me else Color(cyan.lightened(0.3) if i == 0 else Color.WHITE, fade)
-		tower.draw_string(bold if i == 0 or me else font, Vector2(W - 94.0 * s, base), gap, HORIZONTAL_ALIGNMENT_RIGHT, 84.0 * s, maxi(11, roundi(15.0 * s)), gap_col)
-		y += row_h + roundf(3.0 * s)
+		if i == 0 or me:
+			tower.draw_string(bold, Vector2(W - 94.0 * s, base), gap, HORIZONTAL_ALIGNMENT_RIGHT, 84.0 * s, fs_body, gap_col)
+		else:
+			plain_draws.append([Vector2(W - 94.0 * s, base), gap, HORIZONTAL_ALIGNMENT_RIGHT, 84.0 * s, gap_col])
+		y += row_step
+	for d: Array in plain_draws:
+		tower.draw_string(font, d[0], d[1], d[2], d[3], fs_body, d[4])
 
 const _GATE_TAGS := ["NIGHT ONLY", "WET ROADS ONLY", "RAIN ONLY", "FOG ONLY"]
 const _NBSP := "\u00a0"
@@ -1204,7 +1431,13 @@ func _skin_changed() -> void:
 		objective_head.add_theme_color_override("font_color", HudLayout.neon_primary())
 		objective_side.add_theme_color_override("font_color", HudLayout.neon_boost())
 	if is_instance_valid(live_plate):
-		live_plate.add_theme_stylebox_override("panel", _live_plate_box(_live_color if live_title.visible else HudLayout.neon_primary()))
+		var lp_col := _live_color if live_title.visible else HudLayout.neon_primary()
+		_live_plate_color = lp_col
+		live_plate.add_theme_stylebox_override("panel", _live_plate_box(lp_col))
+	_live_title_color = Color(-1.0, -1.0, -1.0, -1.0)
+	_live_plate_bucket = -1
+	_satnav_dirty = true
+	_big_dirty = true
 	street_plate.add_theme_stylebox_override("panel", _street_plate_box())
 	for b in banners.get_children():
 		var sb := (b as Control).get_theme_stylebox("panel") as StyleBoxFlat
@@ -1262,15 +1495,27 @@ func hide_event() -> void:
 
 func set_route(points: PackedVector2Array) -> void:
 	route = points
-	overlay.queue_redraw()
+	_route_ver += 1
+	if map_open:
+		_satnav_dirty = true
+		_big_dirty = true
+		big_overlay.queue_redraw()
+	else:
+		_satnav_dirty = true
+		overlay.queue_redraw()
 
 func set_markers(list: Array) -> void:
 	markers = list
 	nav.markers = list
+	_markers_ver += 1
 	map_sel = clampi(map_sel, 0, maxi(markers.size() - 1, 0))
-	overlay.queue_redraw()
 	if map_open:
+		_satnav_dirty = true
+		_big_dirty = true
 		big_overlay.queue_redraw()
+	else:
+		_satnav_dirty = true
+		overlay.queue_redraw()
 
 ## The progress line under the big map's title.
 func set_summary(text: String) -> void:
@@ -1282,32 +1527,67 @@ func set_summary(text: String) -> void:
 func toggle_map(on: bool) -> void:
 	map_open = on
 	big_map.visible = on
+	minimap.visible = not on
 	tower.visible = not on and not _standings.is_empty()
-	if on and map_rect.size.x > 0.0:
+	if not on:
+		_satnav_dirty = true
+	elif map_rect.size.x > 0.0:
 		# the car, at a medium zoom; the whole area is a key away
 		nav.markers = markers
 		nav.sel = map_sel
 		nav.car_pos = car_pos
 		nav.route = route
 		nav.open(map.bounds, big_overlay.size if big_overlay.size.x > 8.0 else size, car_pos)
-		_map_sync()
+		_map_sync(true)
+		_big_car_pos = car_pos
+		_big_car_heading = car_heading
+		_big_route_ver = _route_ver
+		_big_sel = map_sel
+		_big_dirty = false
 		big_overlay.queue_redraw()
 
-## Pushes the view's centre, radius and aspect into the map picture's shader.
-func _map_sync() -> void:
-	big_map_mat.set_shader_parameter("centre", nav.centre)
-	big_map_mat.set_shader_parameter("radius_m", nav.radius)
-	big_map_mat.set_shader_parameter("aspect", nav.aspect)
+## Pushes the view's centre, radius and aspect into the map picture's shader; true when any uniform changed.
+func _map_sync(force := false) -> bool:
+	var changed := false
+	if force or nav.centre != _big_u_centre:
+		_big_u_centre = nav.centre
+		big_map_mat.set_shader_parameter("centre", nav.centre)
+		changed = true
+	if force or nav.radius != _big_u_radius:
+		_big_u_radius = nav.radius
+		big_map_mat.set_shader_parameter("radius_m", nav.radius)
+		changed = true
+	if force or nav.aspect != _big_u_aspect:
+		_big_u_aspect = nav.aspect
+		big_map_mat.set_shader_parameter("aspect", nav.aspect)
+		changed = true
+	return changed
 
 ## One frame of the open map: held keys, stick and triggers, then the glide toward the goals.
-func map_tick(dt: float) -> void:
-	nav.set_size(big_overlay.size if big_overlay.size.x > 8.0 else size)
+## Returns true when the view or drawn state changed and big_overlay should redraw.
+func map_tick(dt: float) -> bool:
+	var sz := big_overlay.size if big_overlay.size.x > 8.0 else size
+	var prev_sz := nav.size
+	var prev_cursor := nav.cursor
+	var prev_pad := nav.pad
+	nav.set_size(sz)
 	nav.car_pos = car_pos
 	nav.route = route
 	nav.sel = map_sel
 	nav.apply_input(nav.read_input(), dt)
-	nav.step(dt)
-	_map_sync()
+	var moving := nav.step(dt)
+	var view_changed := _map_sync()
+	var dirty := moving or view_changed or _big_dirty or nav.size != prev_sz \
+		or nav.cursor != prev_cursor or nav.pad != prev_pad \
+		or car_pos != _big_car_pos or car_heading != _big_car_heading \
+		or _route_ver != _big_route_ver or map_sel != _big_sel
+	if dirty:
+		_big_car_pos = car_pos
+		_big_car_heading = car_heading
+		_big_route_ver = _route_ver
+		_big_sel = map_sel
+		_big_dirty = false
+	return dirty
 
 ## A key or pad press while the map is open; true when the view took it (zoom, pan, hop, filters, list).
 func map_event(event: InputEvent) -> bool:
@@ -1317,6 +1597,7 @@ func map_event(event: InputEvent) -> bool:
 	nav.sel = map_sel
 	var used := nav.handle_event(event)
 	if used:
+		_map_sync()
 		big_overlay.queue_redraw()
 	return used
 
@@ -1355,24 +1636,215 @@ func press_pause() -> void:
 			pause_index = i
 	pause_buttons[pause_index].pressed.emit()
 
+# ------------------------------------------------------------------------------------------ batched triangle helpers
+
+func _tri_rect(rect: Rect2, col: Color) -> void:
+	var i := _tri_pts.size()
+	_tri_pts.resize(i + 4)
+	_tri_cols.resize(i + 4)
+	_tri_pts[i] = rect.position
+	_tri_pts[i + 1] = Vector2(rect.end.x, rect.position.y)
+	_tri_pts[i + 2] = rect.end
+	_tri_pts[i + 3] = Vector2(rect.position.x, rect.end.y)
+	_tri_cols[i] = col
+	_tri_cols[i + 1] = col
+	_tri_cols[i + 2] = col
+	_tri_cols[i + 3] = col
+	var o := _tri_idx.size()
+	_tri_idx.resize(o + 6)
+	_tri_idx[o] = i
+	_tri_idx[o + 1] = i + 1
+	_tri_idx[o + 2] = i + 2
+	_tri_idx[o + 3] = i
+	_tri_idx[o + 4] = i + 2
+	_tri_idx[o + 5] = i + 3
+
+func _tri_frame(rect: Rect2, col: Color, width := 1.0) -> void:
+	var h := width * 0.5
+	_tri_rect(Rect2(rect.position.x - h, rect.position.y - h, rect.size.x + width, width), col)
+	_tri_rect(Rect2(rect.position.x - h, rect.end.y - h, rect.size.x + width, width), col)
+	_tri_rect(Rect2(rect.position.x - h, rect.position.y + h, width, rect.size.y - width), col)
+	_tri_rect(Rect2(rect.end.x - h, rect.position.y + h, width, rect.size.y - width), col)
+
+func _tri_add_tri(a: Vector2, b: Vector2, c: Vector2, col: Color) -> void:
+	var i := _tri_pts.size()
+	_tri_pts.resize(i + 3)
+	_tri_cols.resize(i + 3)
+	_tri_pts[i] = a
+	_tri_pts[i + 1] = b
+	_tri_pts[i + 2] = c
+	_tri_cols[i] = col
+	_tri_cols[i + 1] = col
+	_tri_cols[i + 2] = col
+	var o := _tri_idx.size()
+	_tri_idx.resize(o + 3)
+	_tri_idx[o] = i
+	_tri_idx[o + 1] = i + 1
+	_tri_idx[o + 2] = i + 2
+
+func _tri_poly(pts: PackedVector2Array, col: Color) -> void:
+	var n := pts.size()
+	if n < 3:
+		return
+	var base := _tri_pts.size()
+	_tri_pts.resize(base + n)
+	_tri_cols.resize(base + n)
+	for k in n:
+		_tri_pts[base + k] = pts[k]
+		_tri_cols[base + k] = col
+	var ibase := _tri_idx.size()
+	_tri_idx.resize(ibase + (n - 2) * 3)
+	for k in n - 2:
+		var o := ibase + k * 3
+		_tri_idx[o] = base
+		_tri_idx[o + 1] = base + k + 1
+		_tri_idx[o + 2] = base + k + 2
+
+func _tri_disc(center: Vector2, r: float, segs: int, col: Color) -> void:
+	if r <= 0.3 or segs < 3:
+		return
+	var base := _tri_pts.size()
+	_tri_pts.resize(base + segs + 1)
+	_tri_cols.resize(base + segs + 1)
+	_tri_pts[base] = center
+	_tri_cols[base] = col
+	var step := TAU / float(segs)
+	for k in segs:
+		var a := step * float(k)
+		_tri_pts[base + 1 + k] = center + Vector2(cos(a), sin(a)) * r
+		_tri_cols[base + 1 + k] = col
+	var ibase := _tri_idx.size()
+	_tri_idx.resize(ibase + segs * 3)
+	for k in segs:
+		var o := ibase + k * 3
+		_tri_idx[o] = base
+		_tri_idx[o + 1] = base + 1 + k
+		_tri_idx[o + 2] = base + 1 + ((k + 1) % segs)
+
+func _tri_ring(center: Vector2, r: float, width: float, segs: int, col: Color) -> void:
+	if segs < 3 or width <= 0.0:
+		return
+	var ri := maxf(0.0, r - width * 0.5)
+	var ro := r + width * 0.5
+	var base := _tri_pts.size()
+	_tri_pts.resize(base + segs * 2)
+	_tri_cols.resize(base + segs * 2)
+	var step := TAU / float(segs)
+	for k in segs:
+		var a := step * float(k)
+		var d := Vector2(cos(a), sin(a))
+		var v := base + k * 2
+		_tri_pts[v] = center + d * ri
+		_tri_pts[v + 1] = center + d * ro
+		_tri_cols[v] = col
+		_tri_cols[v + 1] = col
+	var ibase := _tri_idx.size()
+	_tri_idx.resize(ibase + segs * 6)
+	for k in segs:
+		var v0 := base + k * 2
+		var v1 := base + ((k + 1) % segs) * 2
+		var o := ibase + k * 6
+		_tri_idx[o] = v0
+		_tri_idx[o + 1] = v1
+		_tri_idx[o + 2] = v1 + 1
+		_tri_idx[o + 3] = v0
+		_tri_idx[o + 4] = v1 + 1
+		_tri_idx[o + 5] = v0 + 1
+
+func _tri_strip(pts: PackedVector2Array, width: float, col: Color, aa := 1.0) -> void:
+	var n := pts.size()
+	if n < 2:
+		return
+	var clear := Color(col, 0.0)
+	var half := width * 0.5
+	var outer := half + aa
+	var base := _tri_pts.size()
+	_tri_pts.resize(base + n * 4)
+	_tri_cols.resize(base + n * 4)
+	for i in n:
+		var p := pts[i]
+		var prev := pts[i - 1] if i > 0 else p
+		var next := pts[i + 1] if i < n - 1 else p
+		var n1 := (p - prev).normalized().orthogonal() if p != prev else Vector2.ZERO
+		var n2 := (next - p).normalized().orthogonal() if next != p else Vector2.ZERO
+		var ns := n1 + n2
+		var m := ns.normalized() if ns != Vector2.ZERO else (n1 if n1 != Vector2.ZERO else n2)
+		var k := 1.0 / maxf(0.5, m.dot(n1 if n1 != Vector2.ZERO else n2))
+		var mk := m * k
+		var v := base + i * 4
+		_tri_pts[v] = p + mk * outer
+		_tri_pts[v + 1] = p + mk * half
+		_tri_pts[v + 2] = p - mk * half
+		_tri_pts[v + 3] = p - mk * outer
+		_tri_cols[v] = clear
+		_tri_cols[v + 1] = col
+		_tri_cols[v + 2] = col
+		_tri_cols[v + 3] = clear
+	var ibase := _tri_idx.size()
+	_tri_idx.resize(ibase + (n - 1) * 18)
+	for i in n - 1:
+		var a := base + i * 4
+		var b := a + 4
+		var seg_o := ibase + i * 18
+		for band in 3:
+			var o := seg_o + band * 6
+			_tri_idx[o] = a + band
+			_tri_idx[o + 1] = b + band
+			_tri_idx[o + 2] = b + band + 1
+			_tri_idx[o + 3] = a + band
+			_tri_idx[o + 4] = b + band + 1
+			_tri_idx[o + 5] = a + band + 1
+
+func _tri_flush(canvas: CanvasItem) -> void:
+	if not _tri_idx.is_empty():
+		RenderingServer.canvas_item_add_triangle_array(canvas.get_canvas_item(), _tri_idx, _tri_pts, _tri_cols)
+	_tri_pts.clear()
+	_tri_cols.clear()
+	_tri_idx.clear()
+
 # ------------------------------------------------------------------------------------------ drawing
 
 ## Map metres -> minimap pixels (heading up), projected isotropically into the inscribed disc of `sz`.
 func _mini_xy(p: Vector2, radius: float, sz: Vector2) -> Vector2:
-	var disc_d := minf(sz.x, sz.y)
-	var disc_sz := Vector2(disc_d, disc_d)
-	return sz * 0.5 + (MapMarker.mini_xy(p, car_pos, car_heading, radius, disc_sz) - disc_sz * 0.5)
+	var disc_r := minf(sz.x, sz.y) * 0.5
+	var disc_half := Vector2(disc_r, disc_r)
+	return (sz * 0.5 - disc_half) + MapMarker.mini_xy_cs(p, car_pos, cos(car_heading), sin(car_heading), radius, disc_half)
 
 ## Clips `route` (map metres) into contiguous pixel polylines strictly inside `(centre, max_r)`.
-func _clip_route_runs(sz: Vector2, radius: float, centre: Vector2, max_r: float) -> Array[PackedVector2Array]:
+## Uses precomputed (ch, sh) + world-space segment AABB culling to skip far route segments cheaply.
+func _clip_route_runs(sz: Vector2, radius: float, centre: Vector2, max_r: float, ch: float, sh: float, disc_half: Vector2, off: Vector2) -> Array[PackedVector2Array]:
 	var runs: Array[PackedVector2Array] = []
-	if route.size() < 2 or max_r <= 0.0:
+	var n := route.size()
+	if n < 2 or max_r <= 0.0:
 		return runs
 	var max_r2 := max_r * max_r
+	var wr := maxf(radius, 1.0) * (max_r / maxf(disc_half.x, 1e-6)) + 1.0
+	var min_x := car_pos.x - wr
+	var max_x := car_pos.x + wr
+	var min_y := car_pos.y - wr
+	var max_y := car_pos.y + wr
 	var cur := PackedVector2Array()
-	var prev_q := _mini_xy(route[0], radius, sz)
-	for i in range(1, route.size()):
-		var q := _mini_xy(route[i], radius, sz)
+	var prev_w := route[0]
+	var prev_q := Vector2.ZERO
+	var prev_valid := false
+	for i in range(1, n):
+		var w := route[i]
+		# Exact world-space AABB reject: if both endpoints lie beyond the same side of the disc's bounding box,
+		# the segment cannot intersect the clip circle.
+		if (prev_w.x < min_x and w.x < min_x) or (prev_w.x > max_x and w.x > max_x) \
+				or (prev_w.y < min_y and w.y < min_y) or (prev_w.y > max_y and w.y > max_y):
+			if cur.size() >= 2:
+				runs.append(cur)
+				cur = PackedVector2Array()
+			elif not cur.is_empty():
+				cur.clear()
+			prev_w = w
+			prev_valid = false
+			continue
+		if not prev_valid:
+			prev_q = off + MapMarker.mini_xy_cs(prev_w, car_pos, ch, sh, radius, disc_half)
+			prev_valid = true
+		var q := off + MapMarker.mini_xy_cs(w, car_pos, ch, sh, radius, disc_half)
 		var da := prev_q - centre
 		var v := q - prev_q
 		var a_k := v.length_squared()
@@ -1408,7 +1880,10 @@ func _clip_route_runs(sz: Vector2, radius: float, centre: Vector2, max_r: float)
 		else:
 			if cur.size() >= 2:
 				runs.append(cur)
-			cur = PackedVector2Array()
+				cur = PackedVector2Array()
+			elif not cur.is_empty():
+				cur.clear()
+		prev_w = w
 		prev_q = q
 	if cur.size() >= 2:
 		runs.append(cur)
@@ -1420,20 +1895,24 @@ func _clip_route_runs(sz: Vector2, radius: float, centre: Vector2, max_r: float)
 func minimap_draw_plan(sz: Vector2, radius: float) -> Dictionary:
 	var centre := sz * 0.5
 	var disc_r := minf(sz.x, sz.y) * 0.5
+	var disc_half := Vector2(disc_r, disc_r)
+	var off := centre - disc_half
+	var ch := cos(car_heading)
+	var sh := sin(car_heading)
 	var ms := disc_r / 150.0 # 1.0 at the 300 px design disc, scaling cleanly on smaller canvases
 	var inner_r := disc_r * MINIMAP_INNER_FRAC
 	var lim_r := disc_r * MINIMAP_CLAMP_FRAC
 	var lim_frac := lim_r / maxf(sz.x, 1.0)
 	var route_half_w := 5.0 * ms # outer glow polyline width is 10.0 * ms
 	var route_r := minf(disc_r * MINIMAP_ROUTE_FRAC, maxf(0.0, inner_r - route_half_w))
-	var route_runs := _clip_route_runs(sz, radius, centre, route_r)
+	var route_runs := _clip_route_runs(sz, radius, centre, route_r, ch, sh, disc_half, off)
 	var arrow_tip_d := 13.0 * ms # clamped centre 0.78*R + 13*ms = 0.867*R < 0.875*R (inside the dark bezel)
 	var items: Array[Dictionary] = []
 	# nearby non-routed POIs first (under stage, mission, live and GPS pins)
 	for m in Poi.minimap_pois(markers, car_pos, radius, 8, MINIMAP_POI_REACH):
 		if bool(m.get("routed", false)):
 			continue
-		var q := _mini_xy(m.pos, radius, sz)
+		var q := off + MapMarker.mini_xy_cs(m.pos, car_pos, ch, sh, radius, disc_half)
 		if q.distance_to(centre) > lim_r + 0.01:
 			continue
 		var poi_r := 5.0 * ms
@@ -1447,7 +1926,7 @@ func minimap_draw_plan(sz: Vector2, radius: float) -> Dictionary:
 		if kind == "poi":
 			if not bool(m.get("routed", false)):
 				continue
-			var rim := MapMarker.rim_clamp(_mini_xy(m.pos, radius, sz), sz, lim_frac)
+			var rim := MapMarker.rim_clamp(off + MapMarker.mini_xy_cs(m.pos, car_pos, ch, sh, radius, disc_half), sz, lim_frac)
 			var q: Vector2 = rim.pos
 			var edge: bool = rim.edge
 			var dir: Vector2 = rim.dir
@@ -1459,7 +1938,7 @@ func minimap_draw_plan(sz: Vector2, radius: float) -> Dictionary:
 				"tip": q + dir * arrow_tip_d if edge else q,
 			})
 			continue
-		var rim := MapMarker.rim_clamp(_mini_xy(m.pos, radius, sz), sz, lim_frac)
+		var rim := MapMarker.rim_clamp(off + MapMarker.mini_xy_cs(m.pos, car_pos, ch, sh, radius, disc_half), sz, lim_frac)
 		var q: Vector2 = rim.pos
 		var edge: bool = rim.edge
 		var dir: Vector2 = rim.dir
@@ -1471,9 +1950,7 @@ func minimap_draw_plan(sz: Vector2, radius: float) -> Dictionary:
 			"pin": pin, "halo_r": halo_r, "outer_r": maxf(halo_r, ring_r),
 			"tip": q + dir * arrow_tip_d if edge else q,
 		})
-	var f := Vector2(cos(car_heading), sin(car_heading))
-	var rt := Vector2(-f.y, f.x)
-	var north := Vector2(Vector2(0, -1).dot(rt), -Vector2(0, -1).dot(f)).normalized()
+	var north := Vector2(-ch, sh).normalized()
 	var nr := 9.5 * ms
 	var north_stroke := 1.6 * ms
 	var np := centre + north * (disc_r * MINIMAP_NORTH_FRAC)
@@ -1494,36 +1971,62 @@ func _draw_minimap_overlay() -> void:
 	var cyan := HudLayout.neon_primary()
 	var hot := HudLayout.neon_hot()
 	var route_col := hot.lerp(PURPLE.lightened(0.2), 0.35)
+	var routed_ring_col := PURPLE.lightened(0.25)
+	# Batch route ribbons + all POI/event/waypoint discs, rings & edge arrows into one triangle array call
 	for pts: PackedVector2Array in plan.route_runs:
-		overlay.draw_polyline(pts, Color(route_col, 0.32), 10.0 * ms, true)
-		overlay.draw_polyline(pts, route_col, 4.6 * ms, true)
-		overlay.draw_polyline(pts, Color(1.0, 1.0, 1.0, 0.72), 1.6 * ms, true)
+		_tri_strip(pts, 10.0 * ms, Color(route_col, 0.32))
+		_tri_strip(pts, 4.6 * ms, route_col)
+		_tri_strip(pts, 1.6 * ms, Color(1.0, 1.0, 1.0, 0.72))
+	var unknown_qs: Array = [] ## [pos, rr, col]
 	for it: Dictionary in plan.items:
 		var m: Dictionary = it.marker
 		var q: Vector2 = it.pos
 		var edge: bool = it.edge
 		var dir: Vector2 = it.dir
 		if bool(it.is_poi):
-			_draw_poi(overlay, q, m, float(it.poi_r), false)
+			var r: float = float(it.poi_r)
+			var col: Color = m.color
+			if bool(m.get("unknown", false)):
+				var rr := r * 1.25
+				_tri_disc(q, rr + 2.0, 16, Color(0, 0, 0, 0.6))
+				_tri_disc(q, rr, 16, Color(CmrStyle.PLATE, 0.85))
+				_tri_ring(q, rr, 1.5, 18, col)
+				unknown_qs.append([q, rr, col])
+			else:
+				var shape := String(m.get("shape", "square"))
+				_tri_poly(MapMarker.shape_points(shape, q, r + 2.0), Color(0, 0, 0, 0.65))
+				_tri_poly(MapMarker.shape_points(shape, q, r), col)
+			if bool(m.get("routed", false)):
+				_tri_ring(q, r * 2.0, 2.5, 22, routed_ring_col)
 			if edge:
 				var tip: Vector2 = it.tip
 				var side := Vector2(-dir.y, dir.x) * (4.0 * ms)
 				var base_c := q + dir * (8.6 * ms)
-				overlay.draw_colored_polygon(PackedVector2Array([tip, base_c + side, base_c - side]), PURPLE.lightened(0.25))
+				_tri_add_tri(tip, base_c + side, base_c - side, routed_ring_col)
 		else:
 			var pin: bool = it.pin
+			var mcol: Color = m.color
 			# glowing halo + dark disc under every marker so it pops on bright water and dark tarmac alike
-			overlay.draw_circle(q, float(it.halo_r), Color(m.color, 0.26))
-			overlay.draw_circle(q, (6.5 if edge else 8.5) * ms, Color(0, 0, 0, 0.75))
-			overlay.draw_circle(q, (4.8 if edge else 6.5) * ms, m.color)
+			_tri_disc(q, float(it.halo_r), 18, Color(mcol, 0.26))
+			_tri_disc(q, (6.5 if edge else 8.5) * ms, 16, Color(0, 0, 0, 0.75))
+			_tri_disc(q, (4.8 if edge else 6.5) * ms, 16, mcol)
 			if pin:
-				overlay.draw_arc(q, (7.6 if edge else 9.5) * ms, 0.0, TAU, 20, Color.WHITE, 2.0 * ms, true)
+				_tri_ring(q, (7.6 if edge else 9.5) * ms, 2.0 * ms, 20, Color.WHITE)
 			if edge:
 				# beyond the map's range: pinned just inside the ring with a small arrow pointing towards it
 				var tip: Vector2 = it.tip
 				var side := Vector2(-dir.y, dir.x) * (4.2 * ms)
 				var base_c := q + dir * (7.2 * ms)
-				overlay.draw_colored_polygon(PackedVector2Array([tip, base_c + side, base_c - side]), Color.WHITE if pin else (m.color as Color))
+				_tri_add_tri(tip, base_c + side, base_c - side, Color.WHITE if pin else mcol)
+	_tri_flush(overlay)
+	if not unknown_qs.is_empty():
+		var qfont := CmrStyle.font(900)
+		for uq: Array in unknown_qs:
+			var qp: Vector2 = uq[0]
+			var rr: float = uq[1]
+			var qcol: Color = uq[2]
+			var fs := int(rr * 1.7)
+			overlay.draw_string(qfont, qp + Vector2(-rr, fs * 0.36), "?", HORIZONTAL_ALIGNMENT_CENTER, rr * 2.0, fs, qcol.lightened(0.2))
 	# the car: crisp chevron at the centre pointing up (minimap rotates heading-up)
 	_draw_car_pointer(overlay, plan.centre, -PI * 0.5, ms, false)
 	# north badge tucked strictly inside the glowing ring

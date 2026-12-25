@@ -227,7 +227,7 @@ func _draw_panel(hud: OpenWorldHud) -> void:
 	var nav: MapNav = hud.nav
 	var list := nav.current_items()
 	var lay := MapNav.layout(cv.size, list.size() if nav.panel_open else 0)
-	var counts := MapNav.counts(hud.markers)
+	var counts := nav.current_counts()
 	var font := CmrStyle.font(800)
 	if nav.panel_open:
 		var pr: Rect2 = lay.panel

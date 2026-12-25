@@ -279,9 +279,7 @@ func think(car: RaceCar) -> void:
 		var order: Array = race.order
 		var ahead: RaceCar = order[car.pos - 2] if car.pos - 2 >= 0 and car.pos - 2 < order.size() else null
 		var behind: RaceCar = order[car.pos] if car.pos < order.size() else null
-		var clear := func(o: RaceCar) -> bool:
-			return o == null or absf(o.lap * L + o.s - (car.lap * L + car.s)) > 110.0
-		if car.tyre.wear < 0.55 and clear.call(ahead) and clear.call(behind):
+		if car.tyre.wear < 0.55 and _clear_of(car, ahead, L) and _clear_of(car, behind, L):
 			b.mind = "manage"
 	# judge an attack on you: did you move across to cover it?
 	if b.att and not b.att.judged and race.clock - b.att.t > 1.2:
@@ -289,11 +287,18 @@ func think(car: RaceCar) -> void:
 		var moved: bool = (p.d - b.att.d0) * b.att.side > 0.7
 		mem.block = mem.block * 0.88 + (0.12 if moved else 0.0)
 
+func _clear_of(car: RaceCar, o: RaceCar, L: float) -> bool:
+	return o == null or absf(o.lap * L + o.s - (car.lap * L + car.s)) > 110.0
+
 ## Adjust a bot's lateral target (after traffic logic): cover the side you're likely to attack,
 ## or switch sides when you block its move.
-func adjust(car: RaceCar, t: Dictionary, lim: float) -> Dictionary:
+func adjust(car: RaceCar, t, lim: float):
 	var b := car.brain
 	var p: RaceCar = race.player
+	if race.rc != null and (race.rc.no_pass(car) or race.rc.hold_behind_player(car)) and not race.rc.may_repass_player(car):
+		b.covering = false
+		b.cover_until = 0.0
+		return t
 	if b.mind == "defend" and car.overtake_t <= 0.0:
 		var i := bin(car.s)
 		var hist := 0.0

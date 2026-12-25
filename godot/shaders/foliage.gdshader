@@ -39,7 +39,10 @@ void vertex() {
 	vec3 bend = vec3(sway, 0.0, sway * 0.4) * h * h * 0.35 * sway_wind;
 	// the flutter only moves the leaves (bright vertex alpha marks foliage)
 	bend += vec3(sin(TIME * 6.0 + VERTEX.x * 3.0 + phase), 0.0, cos(TIME * 5.3 + VERTEX.z * 3.0)) * 0.03 * sway_wind * COLOR.a;
-	VERTEX += (inverse(mat3(MODEL_MATRIX)) * bend);
+	// MODEL_MATRIX is rotation + scale: invert via transpose over squared column lengths
+	mat3 m = mat3(MODEL_MATRIX);
+	vec3 inv = vec3(dot(m[0], m[0]), dot(m[1], m[1]), dot(m[2], m[2]));
+	VERTEX += (transpose(m) * bend) / max(inv, vec3(1e-4));
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	world_normal = normalize(MODEL_NORMAL_MATRIX * NORMAL);
 }
@@ -52,25 +55,29 @@ void fragment() {
 	float rough = roughness_value;
 	float spec = 0.3;
 	float back_k = 1.0;
-	float up = clamp(normalize(world_normal).y, 0.0, 1.0);
-	float w = clamp(max(wet, rain * 0.65), 0.0, 1.0);
-	if (w > 0.001) {
-		float wet_k = w * (0.55 + 0.45 * up);
-		col *= mix(1.0, 0.74, w * (0.7 + 0.3 * up));
-		rough = mix(rough, mix(0.50, 0.38, COLOR.a), wet_k);
-		spec = mix(spec, mix(0.38, 0.44, COLOR.a), wet_k);
-	}
-	if (snow > 0.001) {
-		vec3 snow_col = vec3(0.90, 0.93, 0.98) * (0.91 + 0.16 * n);
-		float leaf_bias = mix(-0.18, 0.16, COLOR.a) + 0.12 * crown_height * COLOR.a;
-		float snow_cover = clamp(snow * smoothstep(0.18, 0.72, up + leaf_bias + (n - 0.5) * 0.48) * 1.15, 0.0, 1.0);
-		col = mix(col, snow_col, snow_cover * 0.92);
-		rough = mix(rough, 0.82, snow_cover);
-		spec = mix(spec, 0.25, snow_cover);
-		back_k *= 1.0 - snow_cover * 0.85;
+	if (wet > 0.001 || rain > 0.001 || snow > 0.001) {
+		float up = clamp(normalize(world_normal).y, 0.0, 1.0);
+		float w = clamp(max(wet, rain * 0.65), 0.0, 1.0);
+		if (w > 0.001) {
+			float wet_k = w * (0.55 + 0.45 * up);
+			col *= mix(1.0, 0.74, w * (0.7 + 0.3 * up));
+			rough = mix(rough, mix(0.50, 0.38, COLOR.a), wet_k);
+			spec = mix(spec, mix(0.38, 0.44, COLOR.a), wet_k);
+		}
+		if (snow > 0.001) {
+			vec3 snow_col = vec3(0.90, 0.93, 0.98) * (0.91 + 0.16 * n);
+			float leaf_bias = mix(-0.18, 0.16, COLOR.a) + 0.12 * crown_height * COLOR.a;
+			float snow_cover = clamp(snow * smoothstep(0.18, 0.72, up + leaf_bias + (n - 0.5) * 0.48) * 1.15, 0.0, 1.0);
+			col = mix(col, snow_col, snow_cover * 0.92);
+			rough = mix(rough, 0.82, snow_cover);
+			spec = mix(spec, 0.25, snow_cover);
+			back_k *= 1.0 - snow_cover * 0.85;
+		}
 	}
 	ALBEDO = col;
 	ROUGHNESS = rough;
 	SPECULAR = spec;
+	AO = mix(0.68, 1.0, smoothstep(0.0, 0.85, crown_height));
+	AO_LIGHT_AFFECT = 0.5;
 	BACKLIGHT = base_col * translucency * COLOR.a * back_k;
 }

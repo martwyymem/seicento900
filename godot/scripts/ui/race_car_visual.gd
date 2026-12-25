@@ -34,6 +34,14 @@ var _wheel_radius := WHEEL_RADIUS
 var _wheelbase := WHEELBASE
 var _wheel_spots: Array = WHEEL_SPOTS
 static var _env_materials: Array[ShaderMaterial] = [] ## every car_coat.gdshader material, see _env_material()
+static var _sky_top := Color(0.0, 0.0, 0.0, 0.0)
+static var _sky_horizon := Color(0.0, 0.0, 0.0, 0.0)
+static var _sky_set := false
+static var _sky_env_count := -1
+static var _coat_weather := Vector3(-1.0, -1.0, -1.0)
+static var _coat_weather_n := -1
+static var _cached_sun_ref: WeakRef = null
+static var _cached_sky_ref: WeakRef = null
 static var _driver_cache := {} ## driver.glb's meshes by object name: {"mesh", "pos"} (shared by every car)
 
 var paint_material: StandardMaterial3D
@@ -42,6 +50,7 @@ var tail_material: StandardMaterial3D
 var bulb_material: StandardMaterial3D
 const BRAKE_LIGHT_ENERGY := 2.0
 var _brake_light: SpotLight3D
+var _brake_light_mode := -1 ## 0 off, 1 braking, 2 reversing (-1 uninitialized)
 var _near_beam: SpotLight3D ## wide dipped apron filling the tarmac right ahead of the bumper (top edge below horizontal)
 var _beam_pool: Decal ## horizontal tarmac low-beam pool (normal_fade keeps it off walls)
 var body_pivot: Node3D
@@ -123,6 +132,8 @@ var _light_bar: Array[StandardMaterial3D] = [] ## safety car only: left and righ
 var _beacon: OmniLight3D
 var _shell: MeshInstance3D
 var _details_node: MeshInstance3D
+var _contact: MeshInstance3D
+var _contact_mat: StandardMaterial3D
 var _dents_shown := {"front": 0.0, "rear": 0.0, "left": 0.0, "right": 0.0}
 ## Crash damage the body shows (all cosmetic: nothing here feeds back into the sim). The model's loose panels (Bonnet,
 ## DoorL/R, BumperF/R, Boot, each with its "<panel>Details" and stripe/livery pieces, cut out of the Body by
@@ -194,6 +205,8 @@ var _bonnet_ref := 0.0 ## recent forward speed, falling at most BONNET_REF_FALL
 var _bonnet_wind := 0.0 ## s driven above BONNET_WIND_V while popped
 var _bonnet_last := Vector3.ZERO
 var _bonnet_seen := false
+var _damage_active := false
+var _damage_dirty := false
 var _vel := Vector3.ZERO ## the visual's own velocity (m/s), from its motion
 var _loose: Array = [] ## [[Node3D holding a thrown part and its landing plane, age]]
 var _half := Vector2(0.8, 2.0) ## the shell's half width and half length
@@ -254,9 +267,12 @@ func set_car(key: String) -> void:
 	_light_bar.clear()
 	_fx.clear()
 	_brake_light = null
+	_brake_light_mode = -1
 	_near_beam = null
 	_beam_pool = null
 	_beacon = null
+	_contact = null
+	_contact_mat = null
 	_driver = null
 	_drv_body = null
 	_drv_head = null
@@ -284,7 +300,7 @@ func _build() -> void:
 	paint_material.vertex_color_use_as_albedo = true
 	paint_material.vertex_color_is_srgb = true
 	# base coat under a hard, near-mirror clear coat: the coat's Fresnel gives the sky reflection and the rim
-	paint_material.roughness = 0.36
+	paint_material.roughness = 0.26
 	paint_material.metallic = 0.0
 	paint_material.metallic_specular = 0.55
 	paint_material.clearcoat_enabled = true
@@ -293,9 +309,9 @@ func _build() -> void:
 	# orange peel: a fine, subtle triplanar bump that breaks up the sky reflection on flat panels
 	paint_material.normal_enabled = true
 	paint_material.normal_texture = _shared_resources().peel
-	paint_material.normal_scale = 0.12
+	paint_material.normal_scale = 0.02
 	paint_material.uv1_triplanar = true
-	paint_material.uv1_scale = Vector3(22.0, 22.0, 22.0)
+	paint_material.uv1_scale = Vector3(8.0, 8.0, 8.0)
 	paint_material.rim_enabled = true
 	paint_material.rim = 0.18
 	paint_material.rim_tint = 0.65
@@ -304,6 +320,7 @@ func _build() -> void:
 	stripe_material.clearcoat_enabled = true # decals sit under the same clear coat
 	stripe_material.clearcoat = 0.8
 	stripe_material.clearcoat_roughness = 0.05
+	stripe_material.next_pass = sh.coat
 	tail_material = StandardMaterial3D.new()
 	tail_material.albedo_color = (_fit.get("tail_lamp", {}) as Dictionary).get("albedo", Color("#3c0404"))
 	tail_material.roughness = 0.12
@@ -388,9 +405,14 @@ func _build() -> void:
 	var contact := MeshInstance3D.new()
 	contact.name = "ContactShadow"
 	contact.mesh = sh.contact
-	contact.position.y = 0.025
+	var contact_mat := (sh.contact.material as StandardMaterial3D).duplicate() as StandardMaterial3D
+	contact.material_override = contact_mat
+	contact.position.y = 0.012
 	contact.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	contact.visibility_range_end = 100.0
 	add_child(contact)
+	_contact = contact
+	_contact_mat = contact_mat
 
 	number_label = Label3D.new()
 	number_label.name = "RoofNumber"
@@ -401,6 +423,7 @@ func _build() -> void:
 	number_label.position = _fit.roof_number
 	number_label.rotation.x = -PI / 2.0
 	number_label.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	number_label.visibility_range_end = 80.0
 	body_pivot.add_child(number_label)
 
 	# Racing decals: door numbers, sunstrip, bonnet plate and sponsor stacks. Each quad sits 6 mm off the body
@@ -554,6 +577,7 @@ func _build_panel(name: String, part: Dictionary) -> void:
 		var src: MeshInstance3D = null
 		if k == "Details":
 			piece.set_instance_shader_parameter("plate_id", float(posmod(car_number * 5 + 3, PLATE_ROWS)))
+			piece.visibility_range_end = 100.0
 		else:
 			src = stripes_node if k == "Stripes" else body_pivot.get_node(NodePath(k))
 			piece.material_override = src.material_override
@@ -566,12 +590,11 @@ func _build_panel(name: String, part: Dictionary) -> void:
 func _panel_state(name: String) -> int:
 	return int(_panels[name].state) if _panels.has(name) else 0
 
-## The damage for this frame: new impacts, the dents, the panels on their hinges, the wheels.
-func _update_damage(car: RaceCar, dt: float) -> void:
-	_sync_bonnet_parts()
+## Tracks the visual's motion and peak forward speed (for crash delta-v detection on first impact).
+func _track_motion(dt: float) -> float:
 	var pos := global_position if is_inside_tree() else position
 	var vel := (pos - _bonnet_last) / maxf(dt, 1e-3) if _bonnet_seen and dt > 0.0 else Vector3.ZERO
-	if vel.length() > 120.0:
+	if vel.length_squared() > 14400.0:
 		vel = Vector3.ZERO # a teleport (reset, respawn), not motion
 		_bonnet_ref = 0.0
 	_bonnet_last = pos
@@ -579,11 +602,21 @@ func _update_damage(car: RaceCar, dt: float) -> void:
 	_vel = vel
 	var fwd := maxf(0.0, vel.dot(-global_basis.z if is_inside_tree() else -basis.z))
 	_bonnet_ref = maxf(_bonnet_ref - BONNET_REF_FALL * dt, fwd)
+	return fwd
+
+## The damage for this frame: new impacts, the dents, the panels on their hinges, the wheels.
+func _update_damage(car: RaceCar, dt: float, total_dents := -1.0) -> bool:
+	_sync_bonnet_parts()
+	var fwd := _track_motion(dt)
+	var pos := _bonnet_last
+	var vel := _vel
 	var crash := _bonnet_ref - fwd
 	var dents: Dictionary = car.dents
-	var total := 0.0
-	for k in DENT_KEYS:
-		total += float(dents.get(k, 0.0))
+	var total := total_dents
+	if total < 0.0:
+		total = 0.0
+		for k in DENT_KEYS:
+			total += float(dents.get(k, 0.0))
 	if total < 0.05 and car.wheel_off < 0:
 		if _damaged():
 			_repair()
@@ -623,7 +656,7 @@ func _update_damage(car: RaceCar, dt: float) -> void:
 			var tyre := wheels[i].get_child(0) as Node3D
 			# tilted on the spinning hub: the camber and toe wobble round as the wheel turns
 			tyre.rotation = Vector3(0.0, (PI if _wheel_spots[i].x < 0.0 else 0.0) + 0.06 * bend, 0.1 * bend)
-	_show_crush(dt)
+	var crush_moving := _show_crush(dt)
 	var i := 0
 	while i < _loose.size():
 		_loose[i][1] += dt
@@ -635,6 +668,7 @@ func _update_damage(car: RaceCar, dt: float) -> void:
 			_loose.remove_at(i)
 		else:
 			i += 1
+	return crush_moving
 
 ## A wheel gone: that corner of the body down on its hub.
 func _apply_corner_drop() -> void:
@@ -652,6 +686,7 @@ func _take_hit(h: Vector3) -> void:
 	var dv := h.z
 	if dv < 2.0:
 		return
+	_damage_dirty = true
 	var across := clampf(h.x / maxf(_half.x, 0.1), -1.3, 1.3)
 	var along := clampf(0.5 - 0.5 * h.y / maxf(_half.y, 0.1), -0.1, 1.1) # 0 nose .. 1 tail
 	var front_back := absf(h.y) / _half.y > absf(h.x) / _half.x
@@ -743,6 +778,7 @@ func _damaged() -> bool:
 
 ## Everything back on and whole (a repaired or reset car).
 func _repair() -> void:
+	_damage_dirty = true
 	for name in _panels:
 		var p: Dictionary = _panels[name]
 		p.state = 0
@@ -777,6 +813,7 @@ func _repair() -> void:
 func _loosen(name: String) -> void:
 	if not _panels.has(name) or _panels[name].state != 0:
 		return
+	_damage_dirty = true
 	_panels[name].state = 1
 	_panels[name].t = 0.0
 	if name == "Bonnet":
@@ -841,6 +878,7 @@ func _move_panel(name: String, vel: Vector3, fwd: float, dt: float) -> void:
 func _throw(name: String, vel: Vector3) -> void:
 	if not _panels.has(name) or _panels[name].state == 2:
 		return
+	_damage_dirty = true
 	var p: Dictionary = _panels[name]
 	p.state = 2
 	var hinge := p.hinge as Node3D
@@ -908,6 +946,7 @@ func _loose_body(mass: float, xf: Transform3D) -> RigidBody3D:
 
 ## The wheel at this corner torn off: it bounces away and that corner drops onto its hub.
 func _lose_wheel(i: int, vel: Vector3) -> void:
+	_damage_dirty = true
 	_wheel_lost = i
 	var pivot := steer_pivots[i]
 	pivot.visible = false
@@ -941,6 +980,7 @@ func _lose_wheel(i: int, vel: Vector3) -> void:
 func _shatter(name: String) -> void:
 	if not _glass.has(name) or _glass_gone.has(name):
 		return
+	_damage_dirty = true
 	_glass_gone[name] = true
 	var g := _glass[name] as MeshInstance3D
 	g.visible = false
@@ -952,6 +992,7 @@ func _shatter(name: String) -> void:
 func _break_lamp(i: int, _h: Vector3) -> void:
 	if _lamps_broken[i] >= 1.0:
 		return
+	_damage_dirty = true
 	_lamps_broken[i] = 1.0
 	if is_instance_valid(_details_node):
 		_details_node.set_instance_shader_parameter("lamp_broken", _lamps_broken)
@@ -968,6 +1009,7 @@ func lamp_working(left: bool, front: bool) -> float:
 func _scrape(zone: String, across: float, along: float, dv: float) -> void:
 	if not is_instance_valid(body_pivot):
 		return
+	_damage_dirty = true
 	var d: Decal
 	if _scrapes.size() >= SCRAPES:
 		d = _scrapes.pop_front()
@@ -1017,7 +1059,7 @@ func _scrape(zone: String, across: float, along: float, dv: float) -> void:
 	d.modulate = Color(1, 1, 1, clampf(0.5 + 0.04 * dv, 0.55, 0.9))
 
 ## Eases the crush_* blend shapes towards the crush, and the dent_* ones towards the car's dents.
-func _show_crush(dt: float) -> void:
+func _show_crush(dt: float) -> bool:
 	var changed := false
 	for k in CRUSH_SITES:
 		var goal: float = float(_crush.get(k, 0.0))
@@ -1026,13 +1068,14 @@ func _show_crush(dt: float) -> void:
 			_crush_shown[k] = move_toward(now, goal, maxf(dt, 0.001) * (6.0 if goal > now else 1.5)) # in fast, out slowly
 			changed = true
 	if not changed:
-		return
+		return false
 	for e in _shape_idx:
 		var mi: MeshInstance3D = e[0]
 		var idx: Dictionary = e[1]
 		for k in CRUSH_SITES:
 			if idx.has("crush_" + k):
 				mi.set_blend_shape_value(idx["crush_" + k], float(_crush_shown.get(k, 0.0)))
+	return true
 
 ## The stripe and livery pieces of every panel show with the body's.
 func _sync_bonnet_parts() -> void:
@@ -1070,6 +1113,8 @@ func _clear_bonnet() -> void:
 	_bonnet_parts = []
 	_bonnet_state = 0
 	_bonnet_seen = false
+	_damage_active = false
+	_damage_dirty = false
 	_panels.clear()
 	_glass.clear()
 	_glass_gone.clear()
@@ -1099,6 +1144,7 @@ func _add_decal(label: String, mat: StandardMaterial3D, surface: Vector3, normal
 	d.material_override = mat
 	d.transform = Transform3D(Basis(x, z.cross(x), z), surface + z * 0.006)
 	d.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	d.visibility_range_end = 75.0
 	d.visible = mat.albedo_texture != null # no atlas (models/car_decals.png missing): no blank white quads
 	body_pivot.add_child(d)
 	return d
@@ -1111,6 +1157,17 @@ func set_wheel_scale(k: float) -> void:
 		steer_pivots[i].scale = Vector3.ONE * k
 		steer_pivots[i].position = Vector3(spot.x * (1.0 + (k - 1.0) * 0.4), spot.y * k, spot.z)
 	body_pivot.position.y = _wheel_radius * (k - 1.0)
+
+## Drops and fades the contact shadow onto the ground when the car is airborne (h metres above the road).
+func set_ground_clearance(h: float) -> void:
+	if not is_instance_valid(_contact):
+		return
+	var cl := maxf(h, 0.0)
+	var fade := clampf(1.0 - cl / 2.2, 0.0, 1.0)
+	_contact.visible = fade > 0.01
+	_contact.position.y = 0.012 - cl
+	if _contact_mat:
+		_contact_mat.albedo_color.a = fade
 
 func set_paint(color: Color) -> void:
 	if not paint_material:
@@ -1161,19 +1218,20 @@ func _apply_finish() -> void:
 	var grey := color.s < 0.3 and color.v > 0.25 and color.v < 0.85
 	var flake := grey or livery == 1
 	paint_material.metallic = (0.85 if livery == 1 else 0.65) if flake else 0.0
-	paint_material.roughness = (0.3 if livery == 1 else 0.42) if flake else 0.36
+	paint_material.roughness = (0.24 if livery == 1 else 0.28) if flake else 0.26
 	paint_material.normal_enabled = true
 	paint_material.normal_texture = _shared_resources().peel
-	paint_material.normal_scale = 0.12
+	paint_material.normal_scale = 0.02
+	paint_material.uv1_triplanar = true
+	paint_material.uv1_scale = Vector3(8.0, 8.0, 8.0)
 	if flake:
 		paint_material.normal_texture = _shared_resources().flakes
-		paint_material.normal_scale = 0.55 if livery == 1 else 0.35
-		paint_material.uv1_triplanar = true
-		paint_material.uv1_scale = Vector3(14.0, 14.0, 14.0)
+		paint_material.normal_scale = 0.05
+		paint_material.uv1_scale = Vector3(22.0, 22.0, 22.0)
 	stripe_material.albedo_color = Color.WHITE if color.get_luminance() < 0.42 else Color("#202124")
 
 ## Crumples the body, lamps and decals with the model's dent_* blend shapes, easing towards the car's dents.
-func _show_dents(target: Dictionary, dt: float) -> void:
+func _show_dents(target: Dictionary, dt: float) -> bool:
 	var changed := false
 	for k in _dents_shown:
 		var goal: float = target.get(k, 0.0)
@@ -1182,13 +1240,14 @@ func _show_dents(target: Dictionary, dt: float) -> void:
 			_dents_shown[k] = move_toward(now, goal, maxf(dt, 0.001) * 1.5)
 			changed = true
 	if not changed:
-		return
+		return false
 	for e in _shape_idx:
 		var mi: MeshInstance3D = e[0]
 		var idx: Dictionary = e[1]
 		for k in _dents_shown:
 			if idx.has("dent_" + k):
 				mi.set_blend_shape_value(idx["dent_" + k], _dents_shown[k] * DENT_SCALE)
+	return true
 
 ## The paint keeps its colour at any damage: crashes show as dents, scrapes, cracked glass and torn panels,
 ## and the clear coat dulls with them. Repair restores the gloss (damage 0).
@@ -1204,8 +1263,14 @@ func _apply_paint() -> void:
 		var lum := _base_paint().get_luminance()
 		var coat_scale: float = lerpf(1.15, 0.6, smoothstep(0.2, 0.8, lum)) * (1.0 - 0.85 * _damage_shown)
 		_shell.set_instance_shader_parameter("coat", coat_scale)
+		if is_instance_valid(stripes_node):
+			stripes_node.set_instance_shader_parameter("coat", coat_scale)
+		for k in livery_nodes:
+			(livery_nodes[k] as MeshInstance3D).set_instance_shader_parameter("coat", coat_scale)
 		for name in _panels: # the panels are painted with it
-			(_panels[name].parts[0][0] as MeshInstance3D).set_instance_shader_parameter("coat", coat_scale)
+			for p in _panels[name].parts:
+				if String((p[0] as Node).name) == name or p[1] != null:
+					(p[0] as MeshInstance3D).set_instance_shader_parameter("coat", coat_scale)
 
 ## Dress this car as the safety car: white with yellow stripes and an amber light bar on the roof.
 func make_safety_car() -> void:
@@ -1275,33 +1340,79 @@ static func set_night(night: float) -> void:
 
 ## The clear coat's horizon band follows the sky the world is showing (set from the player's car each frame).
 static func set_sky(top: Color, horizon: Color) -> void:
-	var coat: ShaderMaterial = _shared_resources().coat
-	if coat.get_meta("sky", []) != [top, horizon]:
-		coat.set_meta("sky", [top, horizon])
-		for m in _env_materials:
-			m.set_shader_parameter("sky_top", top)
-			m.set_shader_parameter("sky_horizon", horizon)
-		var ambient := horizon.lerp(top, 0.45) * 0.75
-		var sun_col := Color(1.05, 0.98, 0.92)
-		FxParticles.set_environment_lighting(ambient, sun_col, Vector3(0.42, 0.78, 0.46))
+	if _sky_set and _sky_env_count == _env_materials.size() and _sky_top == top and _sky_horizon == horizon:
+		return
+	_sky_top = top
+	_sky_horizon = horizon
+	_sky_set = true
+	_sky_env_count = _env_materials.size()
+	for m in _env_materials:
+		m.set_shader_parameter("sky_top", top)
+		m.set_shader_parameter("sky_horizon", horizon)
+	var ambient := horizon.lerp(top, 0.45) * 0.75
+	var sun_col := Color(1.05, 0.98, 0.92)
+	FxParticles.set_environment_lighting(ambient, sun_col, Vector3(0.42, 0.78, 0.46))
+
+## Updates overcast, fog and probe_active on every car_coat.gdshader mirror material.
+static func set_coat_weather(overcast: float, fog: float, probe_active: float = 0.0) -> void:
+	var sig := Vector3(clampf(overcast, 0.0, 1.0), clampf(fog, 0.0, 1.0), clampf(probe_active, 0.0, 1.0))
+	if _coat_weather_n == _env_materials.size() and sig.is_equal_approx(_coat_weather):
+		return
+	_coat_weather = sig
+	_coat_weather_n = _env_materials.size()
+	for m in _env_materials:
+		m.set_shader_parameter("overcast", sig.x)
+		m.set_shader_parameter("fog", sig.y)
+		m.set_shader_parameter("probe_active", sig.z)
+
 ## The sun's direction and colour for the mirror passes (shaders/car_coat.gdshader), read from the world's directional light.
 func _update_sun() -> void:
-	if not is_instance_valid(_sun):
-		var now := Engine.get_process_frames()
-		if now - _sun_tried < 180 or not is_inside_tree():
-			return
-		_sun_tried = now
-		for l in get_tree().root.find_children("*", "DirectionalLight3D", true, false):
-			if l.visible and (l as DirectionalLight3D).light_energy > 0.0:
-				_sun = l
-				break
-		for e in get_tree().root.find_children("*", "WorldEnvironment", true, false):
-			var env: Environment = (e as WorldEnvironment).environment
-			if env and env.sky and env.sky.sky_material is ShaderMaterial:
-				_sky_mat = env.sky.sky_material
-				break
+	if not is_instance_valid(_sun) or not _sun.is_inside_tree():
+		_sun = null
+		_sky_mat = null
+		if is_instance_valid(_world) and "sun" in _world and is_instance_valid(_world.sun):
+			_sun = _world.sun
+			if "sky_material" in _world and _world.sky_material is ShaderMaterial:
+				_sky_mat = _world.sky_material
+		elif is_inside_tree():
+			var anc := get_parent()
+			for _d in 3:
+				if anc == null:
+					break
+				if "sun" in anc and anc.sun is DirectionalLight3D and is_instance_valid(anc.sun):
+					_sun = anc.sun
+					if "sky_mat" in anc and anc.sky_mat is ShaderMaterial:
+						_sky_mat = anc.sky_mat
+					elif "sky_material" in anc and anc.sky_material is ShaderMaterial:
+						_sky_mat = anc.sky_material
+					break
+				anc = anc.get_parent()
+		if _sun == null and _cached_sun_ref != null:
+			var cs: Variant = _cached_sun_ref.get_ref()
+			if cs is DirectionalLight3D and is_instance_valid(cs) and (cs as DirectionalLight3D).is_inside_tree():
+				_sun = cs as DirectionalLight3D
+				if _cached_sky_ref != null:
+					var csm: Variant = _cached_sky_ref.get_ref()
+					if csm is ShaderMaterial:
+						_sky_mat = csm as ShaderMaterial
+		if _sun == null:
+			var now := Engine.get_process_frames()
+			if now - _sun_tried < 180 or not is_inside_tree():
+				return
+			_sun_tried = now
+			for l in get_tree().root.find_children("*", "DirectionalLight3D", true, false):
+				if l.visible and (l as DirectionalLight3D).light_energy > 0.0:
+					_sun = l
+					break
+			for e in get_tree().root.find_children("*", "WorldEnvironment", true, false):
+				var env: Environment = (e as WorldEnvironment).environment
+				if env and env.sky and env.sky.sky_material is ShaderMaterial:
+					_sky_mat = env.sky.sky_material
+					break
 		if not is_instance_valid(_sun):
 			return
+		_cached_sun_ref = weakref(_sun)
+		_cached_sky_ref = weakref(_sky_mat) if _sky_mat != null else null
 	if _world == null and _sky_mat:
 		if _sky_mat.get_shader_parameter("top_color") is Color:
 			set_sky(_sky_mat.get_shader_parameter("top_color"), _sky_mat.get_shader_parameter("horizon_color"))
@@ -1381,10 +1492,22 @@ func sync(car: RaceCar, dt: float, curvature: float, night: float, ghost: bool) 
 			_brake_light.shadow_enabled = false
 			_brake_light.light_specular = 0.12 # a red wash on the road; on wet tarmac after dark full specular was a blinding blob
 			_brake_light.transform = Transform3D(Basis.looking_at(Vector3(0.0, -0.3, 1.0).normalized()), _fit.brake_light)
+			_brake_light.visible = false
+			_brake_light_mode = -1
 			body_pivot.add_child(_brake_light)
 		# one power: the sun drowns it by day, the dark shows it; white and softer for the reversing lamp
-		_brake_light.light_color = Color(1.0, 0.04, 0.02) if car.brake_on or not reversing else Color(1.0, 0.92, 0.82)
-		_brake_light.light_energy = BRAKE_LIGHT_ENERGY if car.brake_on else (BRAKE_LIGHT_ENERGY * 0.6 if reversing else 0.0)
+		var bl_mode := 1 if car.brake_on else (2 if reversing else 0)
+		if bl_mode != _brake_light_mode:
+			_brake_light_mode = bl_mode
+			_brake_light.visible = bl_mode != 0
+			if bl_mode == 1:
+				_brake_light.light_color = Color(1.0, 0.04, 0.02)
+				_brake_light.light_energy = BRAKE_LIGHT_ENERGY
+			elif bl_mode == 2:
+				_brake_light.light_color = Color(1.0, 0.92, 0.82)
+				_brake_light.light_energy = BRAKE_LIGHT_ENERGY * 0.6
+			else:
+				_brake_light.light_energy = 0.0
 		_sync_headlight_apron(headlamp_level(night))
 
 	if ghost != _ghost:
@@ -1400,9 +1523,24 @@ func sync(car: RaceCar, dt: float, curvature: float, night: float, ghost: bool) 
 		var q: int = _world.quality
 		FxParticles.burst(self, "debris", global_position + Vector3(0.0, 0.35, 0.0), 14, q)
 		FxParticles.burst(self, "sparks", global_position + Vector3(0.0, 0.25, 0.0), 10, q)
-	_show_dents(car.dents, dt)
-	_update_damage(car, dt)
-	_apply_corner_drop()
+	var dents: Dictionary = car.dents
+	var total_dents := 0.0
+	if not dents.is_empty():
+		total_dents = float(dents.get("front", 0.0)) + float(dents.get("rear", 0.0)) + float(dents.get("left", 0.0)) + float(dents.get("right", 0.0))
+	var has_wheel_bend := false
+	for bi in mini(4, car.wheel_bend.size()):
+		if absf(car.wheel_bend[bi] - _bend_shown[bi]) > 0.01:
+			has_wheel_bend = true
+			break
+	if _damage_active or _damage_dirty or total_dents > 0.002 or car.wheel_off >= 0 or has_wheel_bend:
+		_damage_dirty = false
+		var dents_moving := _show_dents(dents, dt)
+		var damage_moving := _update_damage(car, dt, total_dents)
+		_apply_corner_drop()
+		_damage_active = dents_moving or damage_moving or _damaged() or not _loose.is_empty() or _corner_drop > 0.0 or total_dents > 0.002 or car.wheel_off >= 0
+	else:
+		_track_motion(dt)
+		_hits_seen = car.hit_count
 	if absf(hurt - _damage_shown) > 0.02:
 		_damage_shown = hurt
 		_apply_paint()
@@ -1416,9 +1554,9 @@ func sync(car: RaceCar, dt: float, curvature: float, night: float, ghost: bool) 
 			_light_bar[i].emission_energy_multiplier = (3.5 + 3.0 * night) if on else 0.0
 		_beacon.light_energy = (1.2 + 1.8 * night) if car.sc_lights else 0.0
 	_update_fx(car)
-	if _previous_throttle > 0.6 and car.throttle < 0.08 and car.rpm > 3200.0 and _fx_near:
+	if _previous_throttle > 0.6 and car.throttle < 0.08 and car.rpm > 3200.0 and _fx_ok():
 		# a pop from the tailpipe tip (build_seicento.py: 0.30 m right, 0.18 m up, behind the bumper) on a sharp lift
-		FxParticles.burst(self, "backfire", to_global(_fit.tailpipe), 8, _world.quality)
+		FxParticles.burst(self, "backfire", to_global(_fit.tailpipe), 8, _fx_level())
 	_previous_throttle = car.throttle
 	if car.last_hit > _hit_seen and _fx_near and DriftStyle.amount(absf(DriftStyle.slip_angle(car.vx, car.vy, car.heading)), absf(car.speed)) > 0.2:
 		FxParticles.burst(self, "sparks", global_position + Vector3(0.0, 0.25, 0.0), 14, _world.quality) # a wall touched mid-drift
@@ -1779,9 +1917,9 @@ static func _shared_resources(key := "stock") -> Dictionary:
 	# Glass and headlights are the same on every car, so they live on the shared meshes.
 	var glass := StandardMaterial3D.new() # tinted dark and glossy, see-through face-on with Fresnel sky reflection at grazing angles
 	glass.resource_name = "Glass"
-	glass.albedo_color = Color(0.01, 0.014, 0.018, 0.56)
+	glass.albedo_color = Color(0.01, 0.014, 0.018, 0.38)
 	glass.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	glass.cull_mode = BaseMaterial3D.CULL_DISABLED
+	glass.cull_mode = BaseMaterial3D.CULL_BACK
 	glass.roughness = 0.02
 	glass.metallic_specular = 0.6
 	glass.clearcoat_enabled = false
@@ -1809,6 +1947,10 @@ static func _shared_resources(key := "stock") -> Dictionary:
 	var tail_glass_surface := _surface(details, "TailGlass")
 	if tail_glass_surface >= 0:
 		details.surface_set_material(tail_glass_surface, red_glass)
+	var coat_mat: ShaderMaterial = common.get("coat") if not common.is_empty() else _coat_material()
+	var rubber_normal: NoiseTexture2D = common.get("rubber_normal") if not common.is_empty() else _rubber_texture()
+	var plastic_normal: NoiseTexture2D = common.get("plastic_normal") if not common.is_empty() else _plastic_texture()
+	var steel_normal: NoiseTexture2D = common.get("steel_normal") if not common.is_empty() else _steel_grain_texture()
 	var liveries := {}
 	for k in LIVERY_MESHES:
 		var lm: Mesh = meshes.get(LIVERY_MESHES[k], ArrayMesh.new())
@@ -1820,6 +1962,7 @@ static func _shared_resources(key := "stock") -> Dictionary:
 				mm.clearcoat = 0.8
 				mm.clearcoat_roughness = 0.05
 				mm.roughness = 0.35
+				mm.next_pass = coat_mat
 				lm.surface_set_material(i, mm)
 		liveries[k] = lm
 	var head_surface := _surface(details, "Headlight")
@@ -1846,17 +1989,51 @@ static func _shared_resources(key := "stock") -> Dictionary:
 	if lens_surface >= 0:
 		lens.set_shader_parameter("centre", lamp_centre)
 		lens.set_shader_parameter("lamp_half", lamp_half)
-	# Unpainted plastic (bumpers, sills, trim, gaskets): the world's warm sun, ACES and the car's reflection probe lifted the
-	# glTF's dark grey to tan, so these get an explicit near-black, satin, low-specular material.
-	for pair in [[dmeshes, "Bumper", 0.21, 0.55], [dmeshes, "Trim", 0.10, 0.5], [dmeshes, "Gasket", 0.07, 0.8],
-			[[shell], "Trim", 0.10, 0.5], [[shell], "Gasket", 0.07, 0.8]]:
-		if _has_surface(pair[0], pair[1]):
+	var wheel: Mesh = meshes.get("Wheel", BoxMesh.new())
+	var all_meshes: Array = dmeshes + [shell, cabin, wheel]
+	# Unpainted ABS plastic (bumpers, trim) and window gaskets.
+	for mat_name in ["Bumper", "Trim"]:
+		var targets: Array = dmeshes + [shell] if mat_name == "Bumper" else all_meshes
+		if _has_surface(targets, mat_name):
 			var plastic := StandardMaterial3D.new()
-			plastic.resource_name = pair[1]
-			plastic.albedo_color = Color(pair[2] * 0.95, pair[2] * 0.97, pair[2])
-			plastic.roughness = pair[3]
-			plastic.metallic_specular = 0.22
-			_set_surfaces(pair[0], pair[1], plastic)
+			plastic.resource_name = mat_name
+			plastic.albedo_color = Color(0.115, 0.12, 0.135)
+			plastic.roughness = 0.50
+			plastic.metallic_specular = 0.35
+			plastic.normal_enabled = true
+			plastic.normal_texture = plastic_normal
+			plastic.normal_scale = 0.20
+			plastic.uv1_triplanar = true
+			plastic.uv1_scale = Vector3(24.0, 24.0, 24.0)
+			_set_surfaces(targets, mat_name, plastic)
+	if _has_surface(dmeshes + [shell], "Gasket"):
+		var gasket := StandardMaterial3D.new()
+		gasket.resource_name = "Gasket"
+		gasket.albedo_color = Color(0.07 * 0.95, 0.07 * 0.97, 0.07)
+		gasket.roughness = 0.8
+		gasket.metallic_specular = 0.22
+		_set_surfaces(dmeshes + [shell], "Gasket", gasket)
+	# Matte dark charcoal interior/underbody surfaces so the cabin reads cleanly through the glass.
+	for mat_name in ["Interior", "Seat", "Fabric", "Under", "Steel"]:
+		if _has_surface(all_meshes, mat_name):
+			var matte := StandardMaterial3D.new()
+			matte.resource_name = mat_name
+			matte.albedo_color = Color(0.07, 0.075, 0.085)
+			matte.roughness = 0.88
+			matte.metallic_specular = 0.12
+			_set_surfaces(all_meshes, mat_name, matte)
+	# Glossy polycarbonate clearcoat for indicator / amber lenses.
+	for mat_name in ["Indicator", "Amber"]:
+		var targets: Array = dmeshes + [shell]
+		var orig := _find_surface_material(targets, mat_name)
+		if orig or _has_surface(targets, mat_name):
+			var ind := (orig.duplicate() as StandardMaterial3D) if orig is StandardMaterial3D else StandardMaterial3D.new()
+			ind.resource_name = mat_name
+			ind.roughness = 0.22
+			ind.clearcoat_enabled = true
+			ind.clearcoat = 1.0
+			ind.clearcoat_roughness = 0.06
+			_set_surfaces(targets, mat_name, ind)
 	if _has_surface(dmeshes, "Plate"):
 		var plate := ShaderMaterial.new() # a Polish plate from the atlas on the bumpers (car_plate.gdshader)
 		plate.resource_name = "Plate"
@@ -1874,35 +2051,64 @@ static func _shared_resources(key := "stock") -> Dictionary:
 		grille.resource_name = "Grille"
 		grille.shader = load("res://shaders/car_grille.gdshader")
 		_set_surfaces(dmeshes, "Grille", grille)
-	if _has_surface(dmeshes, "Chrome"):
-		# satin-polished automotive chrome: crisp metallic trim without a blinding sun-glare bloom blob across grilles
+	for mat_name in ["Tyre", "Sidewall", "Rim", "BrakeDisc"]:
+		var wi := _surface(wheel, mat_name)
+		if wi < 0:
+			continue
+		var orig := wheel.surface_get_material(wi) as BaseMaterial3D
+		var wm := StandardMaterial3D.new()
+		wm.resource_name = mat_name
+		if orig:
+			wm.albedo_color = orig.albedo_color
+		match mat_name:
+			"Tyre":
+				wm.albedo_color = Color(0.14, 0.145, 0.16)
+				wm.roughness = 0.78
+				wm.metallic_specular = 0.24
+				wm.normal_enabled = true
+				wm.normal_texture = rubber_normal
+				wm.normal_scale = 0.35
+				wm.uv1_triplanar = true
+				wm.uv1_scale = Vector3(14.0, 14.0, 14.0)
+			"Sidewall":
+				wm.albedo_color = Color(0.125, 0.13, 0.145)
+				wm.roughness = 0.68
+				wm.metallic_specular = 0.28
+			"Rim":
+				wm.metallic = 0.90
+				wm.roughness = 0.20
+				wm.clearcoat_enabled = true
+				wm.clearcoat = 0.5
+			"BrakeDisc":
+				wm.albedo_color = Color(0.48, 0.50, 0.53)
+				wm.metallic = 0.88
+				wm.roughness = 0.30
+				wm.normal_enabled = true
+				wm.normal_texture = steel_normal
+				wm.normal_scale = 0.15
+				wm.uv1_triplanar = true
+				wm.uv1_scale = Vector3(20.0, 20.0, 20.0)
+		wheel.surface_set_material(wi, wm)
+	if _has_surface(dmeshes + [wheel], "Chrome"):
+		# polished automotive chrome
 		var chrome := StandardMaterial3D.new()
 		chrome.resource_name = "Chrome"
 		chrome.albedo_color = Color(0.54, 0.56, 0.59)
-		chrome.metallic = 0.52
-		chrome.roughness = 0.44
-		chrome.metallic_specular = 0.12
-		_set_surfaces(dmeshes, "Chrome", chrome)
+		chrome.metallic = 0.96
+		chrome.roughness = 0.08
+		chrome.metallic_specular = 0.6
+		_set_surfaces(dmeshes + [wheel], "Chrome", chrome)
 
-	# Soft dark ellipse under the car keeps it sitting on the road: a dense core under the floor (ambient
-	# occlusion) and a wide soft falloff past the sills and bumpers.
+	# Rounded-body + 4-tyre-patch AO shadow under the car keeps it planted on the road.
 	var contact := PlaneMesh.new()
 	contact.size = fit.contact
-	var fade := Gradient.new()
-	fade.offsets = PackedFloat32Array([0.0, 0.5, 0.78, 1.0])
-	fade.colors = PackedColorArray([Color(0, 0, 0, 0.82), Color(0, 0, 0, 0.72), Color(0, 0, 0, 0.3), Color(0, 0, 0, 0)])
-	var tex := GradientTexture2D.new()
-	tex.gradient = fade
-	tex.fill = GradientTexture2D.FILL_RADIAL
-	tex.fill_from = Vector2(0.5, 0.5)
-	tex.fill_to = Vector2(0.5, 0.0)
-	tex.width = 64
-	tex.height = 64
+	var contact_tex: ImageTexture = common.get("contact_tex") if not common.is_empty() else _contact_ao_texture()
 	var contact_mat := StandardMaterial3D.new()
 	contact_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	contact_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	contact_mat.albedo_texture = tex
+	contact_mat.albedo_texture = contact_tex
 	contact_mat.albedo_color = Color.WHITE
+	contact_mat.render_priority = -2
 	contact.material = contact_mat
 
 	# the loose panels (RaceCarVisual._build_panel) and the glass that breaks: dressed as the Body and the Details they
@@ -1940,9 +2146,10 @@ static func _shared_resources(key := "stock") -> Dictionary:
 	var made := {"shell": shell, "details": details, "cabin": cabin, "panels": panels, "glass": glass_meshes,
 		"scrape": scrape, "scrape_albedo": scrape[0], "scrape_orm": scrape[1],
 		"flakes": common.get("flakes") if not common.is_empty() else _flake_texture(), "peel": common.get("peel") if not common.is_empty() else _peel_texture(),
-		"coat": common.get("coat") if not common.is_empty() else _coat_material(), "puff": common.get("puff") if not common.is_empty() else _puff_mesh(),
+		"rubber_normal": rubber_normal, "plastic_normal": plastic_normal, "steel_normal": steel_normal,
+		"coat": coat_mat, "puff": common.get("puff") if not common.is_empty() else _puff_mesh(),
 		"fx": common.get("fx") if not common.is_empty() else _fx_materials(), "stripes": meshes.get("Stripes", BoxMesh.new()), "liveries": liveries,
-		"wheel": meshes.get("Wheel", BoxMesh.new()), "contact": contact, "head": head, "beam_pos": lamp_info.beam_pos, "nose_z": shell.get_aabb().position.z,
+		"wheel": wheel, "contact": contact, "contact_tex": contact_tex, "head": head, "beam_pos": lamp_info.beam_pos, "nose_z": shell.get_aabb().position.z,
 		"paint_surface": maxi(0, _surface(shell, "Paint")), "tail_surface": maxi(0, _surface(details, "Taillight")), "bulb_surface": _surface(details, "TailBulb")}
 	if key == "stock":
 		_shared = made
@@ -1952,6 +2159,13 @@ static func _shared_resources(key := "stock") -> Dictionary:
 
 static func _has_surface(list: Array, material_name: String) -> bool:
 	return list.any(func(m: Mesh) -> bool: return _surface(m, material_name) >= 0)
+
+static func _find_surface_material(list: Array, material_name: String) -> Material:
+	for m in list:
+		var i := _surface(m as Mesh, material_name)
+		if i >= 0:
+			return (m as Mesh).surface_get_material(i)
+	return null
 
 ## Sets mat on the surface named material_name (the glTF's material) of every mesh in list that has one.
 static func _set_surfaces(list: Array, material_name: String, mat: Material) -> void:
@@ -2019,40 +2233,75 @@ static func _env_material(strength: float, f0: float, priority: float, vertex_co
 	m.render_priority = int(priority) + 1
 	m.set_meta("day_strength", strength)
 	m.set_shader_parameter("strength", strength)
+	if _coat_weather_n >= 0:
+		m.set_shader_parameter("overcast", _coat_weather.x)
+		m.set_shader_parameter("fog", _coat_weather.y)
+		m.set_shader_parameter("probe_active", _coat_weather.z)
 	_env_materials.append(m)
 	return m
+
+## Procedural 64x128 rounded-body + 4-tyre-patch contact AO texture shared by every car.
+static func _contact_ao_texture() -> ImageTexture:
+	const W := 64
+	const H := 128
+	var img := Image.create(W, H, false, Image.FORMAT_RGBA8)
+	for y in H:
+		var v := (float(y) + 0.5) / float(H)
+		var ny := v * 2.0 - 1.0
+		for x in W:
+			var u := (float(x) + 0.5) / float(W)
+			var nx := u * 2.0 - 1.0
+			var qx := maxf(absf(nx) - (0.68 - 0.22), 0.0)
+			var qy := maxf(absf(ny) - (0.74 - 0.22), 0.0)
+			var sd := sqrt(qx * qx + qy * qy) + minf(maxf(absf(nx) - (0.68 - 0.22), absf(ny) - (0.74 - 0.22)), 0.0) - 0.22
+			var body_ao := (1.0 - smoothstep(-0.10, 0.30, sd)) * 0.76
+			var tyre_ao := 0.0
+			for sx: float in [-1.0, 1.0]:
+				for sy: float in [-1.0, 1.0]:
+					var dx: float = (nx - sx * 0.68) / 0.15
+					var dy: float = (ny - sy * 0.56) / 0.11
+					var d2: float = dx * dx + dy * dy
+					tyre_ao = maxf(tyre_ao, exp(-d2 * 1.8) * 0.88 * (1.0 - smoothstep(0.9, 1.6, sqrt(d2))))
+			var edge := smoothstep(1.0, 0.82, absf(nx)) * smoothstep(1.0, 0.82, absf(ny))
+			var a := clampf(maxf(body_ao, tyre_ao) * edge, 0.0, 0.90)
+			img.set_pixel(x, y, Color(0.0, 0.0, 0.0, a))
+	img.generate_mipmaps()
+	return ImageTexture.create_from_image(img)
 
 static func _coat_material() -> ShaderMaterial:
 	return _env_material(1.0, 0.06, 0.0, true)
 
-## Metallic flake: a fine bumpy normal map, tiled triplanar (the model has no UVs) at a few millimetres a flake.
-static func _peel_texture() -> NoiseTexture2D:
+static func _noise_normal(noise_type: FastNoiseLite.NoiseType, frequency: float, octaves: int, size: int, bump: float,
+		cell_return := FastNoiseLite.RETURN_CELL_VALUE) -> NoiseTexture2D:
 	var noise := FastNoiseLite.new()
-	noise.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
-	noise.frequency = 0.05
-	noise.fractal_octaves = 3
+	noise.noise_type = noise_type
+	noise.frequency = frequency
+	noise.fractal_octaves = octaves
+	noise.cellular_return_type = cell_return
 	var tex := NoiseTexture2D.new()
-	tex.width = 256
-	tex.height = 256
+	tex.width = size
+	tex.height = size
 	tex.seamless = true
 	tex.as_normal_map = true
-	tex.bump_strength = 3.0
+	tex.bump_strength = bump
 	tex.noise = noise
 	return tex
 
+## Metallic flake: a fine bumpy normal map, tiled triplanar (the model has no UVs) at a few millimetres a flake.
+static func _peel_texture() -> NoiseTexture2D:
+	return _noise_normal(FastNoiseLite.TYPE_SIMPLEX_SMOOTH, 0.05, 3, 256, 3.0)
+
 static func _flake_texture() -> NoiseTexture2D:
-	var noise := FastNoiseLite.new()
-	noise.noise_type = FastNoiseLite.TYPE_CELLULAR
-	noise.frequency = 0.18
-	noise.cellular_return_type = FastNoiseLite.RETURN_CELL_VALUE
-	var tex := NoiseTexture2D.new()
-	tex.width = 128
-	tex.height = 128
-	tex.seamless = true
-	tex.as_normal_map = true
-	tex.bump_strength = 2.0
-	tex.noise = noise
-	return tex
+	return _noise_normal(FastNoiseLite.TYPE_CELLULAR, 0.18, 1, 256, 2.0)
+
+static func _rubber_texture() -> NoiseTexture2D:
+	return _noise_normal(FastNoiseLite.TYPE_CELLULAR, 0.22, 3, 128, 2.8)
+
+static func _plastic_texture() -> NoiseTexture2D:
+	return _noise_normal(FastNoiseLite.TYPE_SIMPLEX_SMOOTH, 0.25, 2, 128, 2.0)
+
+static func _steel_grain_texture() -> NoiseTexture2D:
+	return _noise_normal(FastNoiseLite.TYPE_SIMPLEX, 0.30, 2, 128, 1.8)
 
 ## One soft, lumpy puff (a billboard quad) shared by every effect; the process materials colour it.
 static func _puff_mesh() -> QuadMesh:

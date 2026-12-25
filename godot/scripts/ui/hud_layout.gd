@@ -49,14 +49,20 @@ static func safe_rect(canvas: Vector2, mode := -1) -> Rect2:
 static func apply_safe_frame(frame: Control, canvas: Vector2, mode := -1) -> Rect2:
 	var r := safe_rect(canvas, mode)
 	if frame != null:
-		frame.anchor_left = 0.0
-		frame.anchor_top = 0.0
-		frame.anchor_right = 1.0
-		frame.anchor_bottom = 1.0
-		frame.offset_left = r.position.x
-		frame.offset_top = r.position.y
-		frame.offset_right = r.end.x - canvas.x
-		frame.offset_bottom = r.end.y - canvas.y
+		var ol := r.position.x
+		var ot := r.position.y
+		var orr := r.end.x - canvas.x
+		var ob := r.end.y - canvas.y
+		if frame.anchor_left != 0.0 or frame.anchor_top != 0.0 or frame.anchor_right != 1.0 or frame.anchor_bottom != 1.0 \
+				or frame.offset_left != ol or frame.offset_top != ot or frame.offset_right != orr or frame.offset_bottom != ob:
+			frame.anchor_left = 0.0
+			frame.anchor_top = 0.0
+			frame.anchor_right = 1.0
+			frame.anchor_bottom = 1.0
+			frame.offset_left = ol
+			frame.offset_top = ot
+			frame.offset_right = orr
+			frame.offset_bottom = ob
 	return r
 
 ## Inward HUD margin (px) inside the safe frame: ~4.5% of the screen at standard 16:9 / 16:10 / 21:9

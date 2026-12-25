@@ -36,13 +36,25 @@ const ELEMENTS := [
 const GAIN := 1.8 ## the whole flare's brightness (it read too faint at 1)
 static var _textures: Array[Texture2D] = []
 
-var source: Node = null ## what it reads (camera, sky material, night, race weather); the parent when unset (the race world)
+var source: Node = null: ## what it reads (camera, sky material, night, race weather); the parent when unset (the race world)
+	set(value):
+		if source != value:
+			source = value
+			_cached_world = null
+			_camera = null
+			_sky = null
 var strength := 0.0 ## 0..1 after the weather, the hour and the view; eased so it does not pop
 var _sun_px := Vector2.ZERO
 var _height := 1.0
 var _canvas: Node2D
 var _copy: BackBufferCopy
 var _material: ShaderMaterial
+var _cached_world: Node = null
+var _camera: Camera3D = null
+var _sky: ShaderMaterial = null
+var _has_race := false
+var _has_overview := false
+var _has_fog := false
 
 func _ready() -> void:
 	layer = 0 # inside the race viewport: over the 3D, which is all this canvas holds
@@ -59,32 +71,61 @@ func _ready() -> void:
 	add_child(_canvas)
 	_canvas.visible = false
 
+func _exit_tree() -> void:
+	_cached_world = null
+	_camera = null
+	_sky = null
+
 func _process(delta: float) -> void:
 	var want := _target() if GfxFx.lens_flare else 0.0
 	strength += (want - strength) * (1.0 - exp(-(6.0 if want < strength else 3.0) * delta))
 	var on := strength > 0.01
-	_canvas.visible = on
-	_copy.visible = on
+	if _canvas.visible != on:
+		_canvas.visible = on
+	if _copy.visible != on:
+		_copy.visible = on
 	if on:
 		_canvas.queue_redraw()
 
 ## How strong the flare should be now (0 when it should not show), setting _sun_px on the way.
 func _target() -> float:
 	var world := source if source else get_parent()
-	var camera: Camera3D = world.get("camera")
-	var sky: ShaderMaterial = world.get("sky_material") if world.get("sky_material") else world.get("sky_mat")
-	var race = world.get("race") # none in the open world, whose weather (a mission's fog) is its own
-	if not camera or not sky or world.get("overview") or camera.projection != Camera3D.PROJECTION_PERSPECTIVE:
+	if not is_instance_valid(world):
 		return 0.0
-	if "race" in world and not race:
+	if world != _cached_world:
+		_cached_world = world
+		_camera = null
+		_sky = null
+		_has_race = "race" in world
+		_has_overview = "overview" in world
+		_has_fog = not _has_race and "fog" in world
+	if not is_instance_valid(_camera):
+		var c = world.get(&"camera")
+		_camera = c as Camera3D if c is Camera3D else null
+	if not is_instance_valid(_sky):
+		var s = world.get(&"sky_material")
+		if not (s is ShaderMaterial):
+			s = world.get(&"sky_mat")
+		_sky = s as ShaderMaterial if s is ShaderMaterial else null
+	if _camera == null or _sky == null or _camera.projection != Camera3D.PROJECTION_PERSPECTIVE:
+		return 0.0
+	if _has_overview and bool(world.get(&"overview")):
+		return 0.0
+	var race = world.get(&"race") if _has_race else null # none in the open world, whose weather (a mission's fog) is its own
+	if _has_race and not race:
 		return 0.0 # the race world between races
-	var sun_param = sky.get_shader_parameter("sun_dir") # null until the sky is first lit
+	var sun_param = _sky.get_shader_parameter(&"sun_dir") # null until the sky is first lit
 	if not (sun_param is Vector3) or (sun_param as Vector3).length_squared() < 0.01:
 		return 0.0
 	var sun_dir := (sun_param as Vector3).normalized()
 	# up over the horizon and the hills' line, out of the dark, through clear air
-	var amount := smoothstep(-0.01, 0.06, sun_dir.y) * (1.0 - smoothstep(0.1, 0.5, float(world.get("night"))))
-	var overcast = sky.get_shader_parameter("overcast")
+	var amount := smoothstep(-0.01, 0.06, sun_dir.y)
+	if amount < 0.01:
+		return 0.0
+	amount *= 1.0 - smoothstep(0.1, 0.5, float(world.get(&"night")))
+	if amount < 0.01:
+		return 0.0
+	var overcast = _sky.get_shader_parameter(&"overcast")
 	amount *= 1.0 - smoothstep(0.12, 0.45, float(overcast) if overcast != null else 0.0)
 	if race:
 		var weather = race.weather
@@ -92,24 +133,26 @@ func _target() -> float:
 		amount *= 1.0 - smoothstep(0.05, 0.3, weather.fog)
 		if weather.mode == "fog":
 			return 0.0
-	elif not ("race" in world) and world.get("fog") is float: # the open world in a mission's fog
-		amount *= 1.0 - smoothstep(0.05, 0.3, float(world.get("fog")))
+	elif _has_fog: # the open world in a mission's fog
+		var fog_val = world.get(&"fog")
+		if fog_val is float:
+			amount *= 1.0 - smoothstep(0.05, 0.3, float(fog_val))
 	if amount < 0.01:
 		return 0.0
-	var eye := camera.global_position
+	var eye := _camera.global_position
 	var far := eye + sun_dir * 1000.0
-	if camera.is_position_behind(far):
+	if _camera.is_position_behind(far):
 		return 0.0
 	var size := get_viewport().get_visible_rect().size
-	_sun_px = camera.unproject_position(far)
+	_sun_px = _camera.unproject_position(far)
 	_height = size.y
 	# fades out as the sun nears the edge of the picture rather than snapping off there
 	var margin := size.y * 0.08
 	var inside := minf(minf(_sun_px.x, size.x - _sun_px.x), minf(_sun_px.y, size.y - _sun_px.y))
 	amount *= smoothstep(-margin * 0.5, margin, inside)
 	var tap_px := maxf(3.0, size.y * 0.007)
-	_material.set_shader_parameter("sun_uv", _sun_px / size)
-	_material.set_shader_parameter("tap", Vector2(tap_px / size.x, tap_px / size.y))
+	_material.set_shader_parameter(&"sun_uv", _sun_px / size)
+	_material.set_shader_parameter(&"tap", Vector2(tap_px / size.x, tap_px / size.y))
 	_copy.rect = Rect2(_sun_px - Vector2(tap_px, tap_px) * 2.0, Vector2(tap_px, tap_px) * 4.0)
 	return amount
 

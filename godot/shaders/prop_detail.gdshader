@@ -69,7 +69,7 @@ void fragment() {
 		float cloud = n2(uv * 0.35) - 0.5;
 		float fine = n2(uv * 3.1) - 0.5;
 		float pores = smoothstep(0.62, 0.72, n2(uv * 7.3 + 0.4));
-		float streak = vertical ? smoothstep(0.45, 0.75, n2(vec2(uv.x * 0.8, uv.y * 0.1))) * mid_fade : 0.0;
+		float streak = (vertical && mid_fade > 0.001) ? smoothstep(0.45, 0.75, n2(vec2(uv.x * 0.8, uv.y * 0.1))) * mid_fade : 0.0;
 		col *= 1.0 + (cloud * 0.35 + fine * 0.18) * amount;
 		col *= 1.0 - pores * 0.22 * amount;
 		col *= 1.0 - streak * 0.08 * amount;
@@ -82,7 +82,7 @@ void fragment() {
 		float plank = floor(g.x / 0.14);
 		float shade = hash21(vec2(plank, 3.1));
 		float grain_l = n2(vec2(g.x * 11.0 + shade * 9.0, g.y * 0.55 + shade));
-		float grain_f = mix(0.5, n2(vec2(g.x * 40.0, g.y * 1.8)), fine_fade);
+		float grain_f = fine_fade > 0.001 ? mix(0.5, n2(vec2(g.x * 40.0, g.y * 1.8)), fine_fade) : 0.5;
 		float seam = smoothstep(0.012, 0.0, abs(fract(g.x / 0.14) - 0.0)) + smoothstep(0.012, 0.0, abs(fract(g.x / 0.14) - 1.0));
 		col *= (0.78 + 0.34 * shade) * (0.8 + 0.4 * grain_l) * (0.92 + 0.16 * grain_f);
 		col *= 1.0 - seam * 0.5;
@@ -90,13 +90,15 @@ void fragment() {
 		rough = clamp(rough + (grain_f - 0.5) * 0.2, 0.0, 1.0);
 		h = (grain_l - 0.5) * 0.7 - seam * 1.2;
 	} else if (kind == 3 || kind == 10) { // steel (and copper): brushing along the part, scratches, rust bleeding from below
-		float brush = mix(0.5, n2(vec2(uv.x * 0.7, uv.y * 36.0)), fine_fade);
+		float brush = fine_fade > 0.001 ? mix(0.5, n2(vec2(uv.x * 0.7, uv.y * 36.0)), fine_fade) : 0.5;
 		float scratch = smoothstep(0.7, 0.8, n2(vec2(uv.x * 1.3 + 0.2, uv.y * 17.0)));
-		float rust_mask = smoothstep(0.55, 0.78, n2(uv * 1.8 + 0.7)) * (kind == 10 ? 0.0 : 1.0);
+		float rust_mask = kind == 10 ? 0.0 : smoothstep(0.55, 0.78, n2(uv * 1.8 + 0.7));
 		rust_mask *= vertical ? smoothstep(2.5, 0.0, obj_pos.y) : 0.6;
 		col *= 0.88 + 0.24 * brush;
 		col += scratch * 0.06 * amount;
-		col = mix(col, vec3(0.36, 0.17, 0.07) * (0.7 + 0.6 * n2(uv * 6.0)), rust_mask * 0.7 * amount);
+		if (rust_mask > 0.001) {
+			col = mix(col, vec3(0.36, 0.17, 0.07) * (0.7 + 0.6 * n2(uv * 6.0)), rust_mask * 0.7 * amount);
+		}
 		if (kind == 10) { // verdigris creeping from the lower edge of copper
 			float patina = smoothstep(0.45, 0.8, n2(uv * 1.1 + 2.0)) * (vertical ? 1.0 : 0.7);
 			col = mix(col, vec3(0.25, 0.5, 0.42), patina * 0.65 * amount);
@@ -136,7 +138,9 @@ void fragment() {
 		col = mix(col, vec3(0.62, 0.6, 0.56) * (0.8 + 0.4 * lum), mortar * amount);
 		col = mix(far_col, col, fade); // far off, one averaged tone
 		rough = clamp(rough + 0.1 - mortar * 0.1, 0.0, 1.0);
-		h = (n2(uv * 9.0) - 0.5) * 0.3 - mortar * 1.2;
+		if (bump_strength > 0.0 && mid_fade > 0.001) {
+			h = (n2(uv * 9.0) - 0.5) * 0.3 - mortar * 1.2;
+		}
 	} else if (kind == 6) { // roof tiles/shingles: rows with a bright lip and a dark gap, moss and soot
 		float rowh = 0.13;
 		float row = floor(uv.y / rowh);
@@ -165,7 +169,7 @@ void fragment() {
 		float stip = n2(uv * 5.5) - 0.5;
 		float cloud = n2(uv * 0.5 + 0.3) - 0.5;
 		float dirt = vertical ? smoothstep(1.2, 0.0, obj_pos.y) : 0.0;
-		float streak = vertical ? smoothstep(0.55, 0.8, n2(vec2(uv.x * 0.9, uv.y * 0.12))) * mid_fade : 0.0;
+		float streak = (vertical && mid_fade > 0.001) ? smoothstep(0.55, 0.8, n2(vec2(uv.x * 0.9, uv.y * 0.12))) * mid_fade : 0.0;
 		float chip = smoothstep(0.72, 0.8, n2(uv * 6.0 + 4.0)) * smoothstep(1.5, 0.0, obj_pos.y);
 		col *= 1.0 + (stip * 0.12 + cloud * 0.2) * amount;
 		col = mix(col, col * vec3(0.55, 0.5, 0.45), dirt * 0.5 * amount);
@@ -174,8 +178,8 @@ void fragment() {
 		rough = clamp(rough + stip * 0.2 + dirt * 0.15, 0.0, 1.0);
 		h = stip * 0.15 - chip * 0.3;
 	} else if (kind == 9) { // straw: stalks
-		float s1 = mix(0.5, n2(vec2(uv.x * 30.0, uv.y * 1.6)), fine_fade);
-		float s2 = mix(0.5, n2(vec2(uv.x * 9.0 + 0.4, uv.y * 24.0)), fine_fade);
+		float s1 = fine_fade > 0.001 ? mix(0.5, n2(vec2(uv.x * 30.0, uv.y * 1.6)), fine_fade) : 0.5;
+		float s2 = fine_fade > 0.001 ? mix(0.5, n2(vec2(uv.x * 9.0 + 0.4, uv.y * 24.0)), fine_fade) : 0.5;
 		col *= 0.7 + 0.5 * s1 * (0.7 + 0.6 * s2);
 		rough = 0.95;
 		h = (s1 - 0.5) * 0.9;
@@ -187,27 +191,29 @@ void fragment() {
 
 	float spec = 0.4;
 	float w_eff = clamp(max(wet, rain * 0.75), 0.0, 1.0);
-	vec3 wn = normalize(world_normal);
-	float up = clamp(wn.y, 0.0, 1.0);
-	if (w_eff > 0.001) {
-		// upward and windward faces soak more
-		float wind_face = smoothstep(-0.2, 0.8, dot(wn.xz, normalize(vec2(0.75, 0.65))));
-		float exposed = mix(0.45 + 0.55 * wind_face, 1.0, smoothstep(0.1, 0.5, up));
-		float w_surf = clamp(w_eff * exposed, 0.0, 1.0);
-		col *= mix(1.0, 0.68, w_surf);
-		float wet_rough = mix(max(rough * 0.48, 0.32), min(rough, 0.24), smoothstep(0.2, 0.6, up));
-		rough = mix(rough, wet_rough, w_surf);
-		spec = mix(spec, 0.5, w_surf);
-	}
-	if (snow > 0.001) {
-		float sn = n2(world_pos.xz * 0.23 + world_pos.y * 0.17);
-		float snow_cover = clamp(snow * smoothstep(0.28, 0.68, up + (sn - 0.5) * 0.34), 0.0, 1.0);
-		vec3 snow_col = vec3(0.90, 0.93, 0.98) * (0.91 + 0.15 * sn);
-		col = mix(col, snow_col, snow_cover * 0.92);
-		rough = mix(rough, 0.85, snow_cover);
-		metal *= 1.0 - snow_cover;
-		spec = mix(spec, 0.25, snow_cover);
-		h *= 1.0 - snow_cover * 0.8;
+	if (w_eff > 0.001 || snow > 0.001) {
+		vec3 wn = normalize(world_normal);
+		float up = clamp(wn.y, 0.0, 1.0);
+		if (w_eff > 0.001) {
+			// upward and windward faces soak more
+			float wind_face = smoothstep(-0.2, 0.8, dot(wn.xz, normalize(vec2(0.75, 0.65))));
+			float exposed = mix(0.45 + 0.55 * wind_face, 1.0, smoothstep(0.1, 0.5, up));
+			float w_surf = clamp(w_eff * exposed, 0.0, 1.0);
+			col *= mix(1.0, 0.68, w_surf);
+			float wet_rough = mix(max(rough * 0.48, 0.32), min(rough, 0.24), smoothstep(0.2, 0.6, up));
+			rough = mix(rough, wet_rough, w_surf);
+			spec = mix(spec, 0.5, w_surf);
+		}
+		if (snow > 0.001) {
+			float sn = n2(world_pos.xz * 0.23 + world_pos.y * 0.17);
+			float snow_cover = clamp(snow * smoothstep(0.28, 0.68, up + (sn - 0.5) * 0.34), 0.0, 1.0);
+			vec3 snow_col = vec3(0.90, 0.93, 0.98) * (0.91 + 0.15 * sn);
+			col = mix(col, snow_col, snow_cover * 0.92);
+			rough = mix(rough, 0.85, snow_cover);
+			metal *= 1.0 - snow_cover;
+			spec = mix(spec, 0.25, snow_cover);
+			h *= 1.0 - snow_cover * 0.8;
+		}
 	}
 
 	ALBEDO = clamp(col, vec3(0.0), vec3(1.0));
@@ -216,8 +222,8 @@ void fragment() {
 	SPECULAR = spec;
 
 	// screen-space bump from the height above (Mikkelsen)
-	h *= mid_fade;
-	if (bump_strength > 0.0) {
+	if (bump_strength > 0.0 && mid_fade > 0.001) {
+		h *= mid_fade;
 		vec3 dpdx = dFdx(VERTEX);
 		vec3 dpdy = dFdy(VERTEX);
 		vec3 r1 = cross(dpdy, NORMAL);

@@ -83,7 +83,8 @@ void fragment() {
 	float d = UV.x;
 	float s = UV.y;
 	vec2 wxz = world_pos.xz;
-	float px_m = length(fwidth(vec2(d, s)));
+	vec2 ds_fw = fwidth(vec2(d, s));
+	float px = length(ds_fw); // metres per pixel: detail finer than a pixel fades out instead of shimmering
 	float broad = texture(grain, wxz * 0.021).r;
 	float mid = texture(grain, wxz * 0.13 + 0.37).r;
 	float fine = texture(grain, vec2(d, s) * 0.55).r;
@@ -106,46 +107,53 @@ void fragment() {
 	// large blotches of older and newer surface
 	col *= 0.72 + 0.5 * broad + 0.14 * mid;
 	// the baked aggregate: pale stones in dark binder, its own relief and a few glints (the mipmaps average it away far off)
-	vec4 mi = texture(surf_micro, vec2(d, s));
-	vec4 ma = texture(surf_macro, vec2(d, s) * 0.25);
 	float spark = 0.0;
 	vec2 micro_n = vec2(0.0);
-	if (detail > 0.0) {
+	float near_chips = (1.0 - smoothstep(0.006, 0.03, px)) * detail;
+	float near_grit = (1.0 - smoothstep(0.02, 0.09, px)) * detail;
+	float tar_fade = (1.0 - smoothstep(0.03, 0.14, px)) * detail;
+	float tar = 0.0;
+	float crack = 0.0;
+	if (detail > 0.001) {
+		vec4 mi = texture(surf_micro, vec2(d, s));
+		vec4 ma = texture(surf_macro, vec2(d, s) * 0.25);
 		col *= mix(1.0, 0.64 + 0.76 * mi.r, detail);
 		micro_n = (mi.gb - 0.5) * detail;
 		spark = mi.a * detail;
 		// oil and tyre dust, and hairline cracks opening towards the edges where the base is poorer
 		float edge_k = smoothstep(half_width * 0.45, half_width, abs(d));
 		col *= 1.0 - 0.22 * smoothstep(0.4, 0.85, ma.b) * (0.4 + 0.6 * (1.0 - edge_k)) * detail;
-		col *= 1.0 - 0.5 * ma.g * (0.15 + 0.5 * edge_k + 0.6 * street) * detail * (1.0 - smoothstep(0.012, 0.06, px_m));
-	}
-
-	// metres per pixel: detail finer than a pixel fades out instead of shimmering in the distance
-	float px = length(fwidth(vec2(d, s)));
-	float near_chips = (1.0 - smoothstep(0.006, 0.03, px)) * detail;
-	float near_grit = (1.0 - smoothstep(0.02, 0.09, px)) * detail;
-	float tar = 0.0;
-	float crack = 0.0;
-	if (detail > 0.0) {
+		col *= 1.0 - 0.5 * ma.g * (0.15 + 0.5 * edge_k + 0.6 * street) * detail * (1.0 - smoothstep(0.012, 0.06, px));
 		// aggregate: pale stones and dark voids in the binder, then a coarser grit
-		float chips = texture(grain, vec2(d, s) * 7.3 + 0.17).r;
-		float voids = texture(grain, vec2(s, d) * 5.1 + 0.61).r;
-		col *= 1.0 + (smoothstep(0.66, 0.74, chips) * 0.34 - smoothstep(0.34, 0.27, voids) * 0.3) * near_chips;
-		float grit = texture(grain, vec2(d, s) * 1.7 + 0.43).r;
-		col *= 1.0 + (grit - 0.5) * 0.24 * near_grit;
+		if (near_chips > 0.001) {
+			float chips = texture(grain, vec2(d, s) * 7.3 + 0.17).r;
+			float voids = texture(grain, vec2(s, d) * 5.1 + 0.61).r;
+			col *= 1.0 + (smoothstep(0.66, 0.74, chips) * 0.34 - smoothstep(0.34, 0.27, voids) * 0.3) * near_chips;
+		}
+		if (near_grit > 0.001) {
+			float grit = texture(grain, vec2(d, s) * 1.7 + 0.43).r;
+			col *= 1.0 + (grit - 0.5) * 0.24 * near_grit;
+		}
 		// tar snakes: sealed cracks, thin glossy black squiggles over parts of the road
-		float snake_zone = smoothstep(0.56, 0.7, texture(grain, vec2(d, s) * 0.035 + 0.27).r) * (0.6 + 0.4 * street);
-		float snake_n = texture(grain, vec2(d * 0.23, s * 0.085) + 0.53).r;
-		float snake_aa = fwidth(snake_n);
-		tar = (1.0 - smoothstep(0.004, 0.004 + snake_aa * 1.5, abs(snake_n - 0.5))) * snake_zone * (1.0 - smoothstep(0.03, 0.14, px)) * detail;
+		if (tar_fade > 0.001) {
+			float snake_zone = smoothstep(0.56, 0.7, texture(grain, vec2(d, s) * 0.035 + 0.27).r) * (0.6 + 0.4 * street);
+			if (snake_zone > 0.001) {
+				float snake_n = texture(grain, vec2(d * 0.23, s * 0.085) + 0.53).r;
+				float snake_aa = fwidth(snake_n);
+				tar = (1.0 - smoothstep(0.004, 0.004 + snake_aa * 1.5, abs(snake_n - 0.5))) * snake_zone * tar_fade;
+			}
+		}
 	}
-	if (street > 0.0) {
+	if (street > 0.001 && px < 0.12) {
 		// alligator cracking in worn zones, more of it towards the edges where the base gives way
 		float worn_zone = texture(grain, vec2(d, s) * 0.05 + 0.11).r + 0.18 * smoothstep(half_width - 1.8, half_width, abs(d));
-		float e = cell_edge(vec2(d, s) * vec2(1.9, 1.4));
-		float e_aa = fwidth(e);
-		float broken = smoothstep(0.38, 0.55, texture(grain, vec2(d, s) * 0.8 + 0.31).r); // not every edge has opened
-		crack = (1.0 - smoothstep(0.014, 0.014 + e_aa * 1.5, e)) * broken * smoothstep(0.58, 0.7, worn_zone) * street * (1.0 - smoothstep(0.035, 0.11, px));
+		float worn_k = smoothstep(0.58, 0.7, worn_zone);
+		if (worn_k > 0.001) {
+			float e = cell_edge(vec2(d, s) * vec2(1.9, 1.4));
+			float e_aa = fwidth(e);
+			float broken = smoothstep(0.38, 0.55, texture(grain, vec2(d, s) * 0.8 + 0.31).r); // not every edge has opened
+			crack = (1.0 - smoothstep(0.014, 0.014 + e_aa * 1.5, e)) * broken * worn_k * street * (1.0 - smoothstep(0.035, 0.11, px));
+		}
 	}
 
 	// resurfaced patches: rectangles of slightly darker, smoother tarmac; in town many more, each its own age
@@ -211,7 +219,8 @@ void fragment() {
 		float stones = smoothstep(0.58, 0.8, texture(grain, vec2(d, s) * 3.1 + 0.3).r) * (0.4 + 0.6 * gravel_k);
 		base *= 1.0 + (stones - 0.35) * 0.4 + (micro - 0.5) * 0.3;
 		// two wheel ruts, pale loose berm down the middle and at the verges
-		float rut = exp(-pow((abs(abs(d) - half_width * 0.38) - 0.0) / 0.42, 2.0));
+		float rut_d = abs(abs(d) - half_width * 0.38) / 0.42;
+		float rut = exp(-rut_d * rut_d);
 		base *= 1.0 - 0.28 * rut;
 		if (gravel_k > 0.0) {
 			// gravel: between and beside the packed wheel tracks the loose stones lie heaped and paler, in
@@ -247,21 +256,28 @@ void fragment() {
 	col = mix(col, col * 0.62, line * 0.55 * (1.0 - unp));
 	rough = mix(rough, rough * 0.8, line);
 	// braking streaks along the line: long dark smears of rubber, a few wheel widths across
-	float streak = smoothstep(0.62, 0.8, texture(grain, vec2(d * 0.7, s * 0.008) + 0.9).r) * exp(-rl * rl / 5.0) * detail * rubber * (1.0 - unp);
-	col = mix(col, col * 0.55, streak * 0.55);
+	if (detail > 0.001 && rubber > 0.001 && abs(rl) < 4.5 && unp < 0.999) {
+		float streak = smoothstep(0.62, 0.8, texture(grain, vec2(d * 0.7, s * 0.008) + 0.9).r) * exp(-rl * rl / 5.0) * detail * rubber * (1.0 - unp);
+		col = mix(col, col * 0.55, streak * 0.55);
+	}
 	// town roads: the cars' wheels polish two darker tracks in each lane
-	float lane = abs(abs(d) - half_width * 0.5);
-	float wheel = exp(-pow((lane - 0.78) / 0.34, 2.0)) * street * step(half_width, 5.5);
-	col = mix(col, col * 0.78, wheel * 0.55 * (1.0 - unp));
-	rough = mix(rough, rough - 0.12, wheel);
+	if (street > 0.001) {
+		float lane = abs(abs(d) - half_width * 0.5);
+		float wd = (lane - 0.78) / 0.34;
+		float wheel = exp(-wd * wd) * street * step(half_width, 5.5);
+		col = mix(col, col * 0.78, wheel * 0.55 * (1.0 - unp));
+		rough = mix(rough, rough - 0.12, wheel);
+	}
 
 	// dust and marbles collecting at the edges
 	float edge = smoothstep(half_width - 1.4, half_width - 0.2, abs(d)) * edge_dust;
 	col = mix(col, col * 1.35 + vec3(0.03, 0.028, 0.02), edge * (0.55 + 0.45 * mid));
 	// the very edge crumbles into grit and dirt, ragged in town
 	float rim = smoothstep(half_width - 0.55, half_width - 0.05, abs(d));
-	float crumb = smoothstep(0.5, 0.62, texture(grain, vec2(d, s) * 1.3 + 0.2).r * 0.55 + rim * 0.6) * rim * detail;
-	col = mix(col, col * 0.72 + vec3(0.05, 0.045, 0.034), crumb * (0.45 + 0.55 * street));
+	if (detail > 0.001 && rim > 0.001) {
+		float crumb = smoothstep(0.5, 0.62, texture(grain, vec2(d, s) * 1.3 + 0.2).r * 0.55 + rim * 0.6) * rim * detail;
+		col = mix(col, col * 0.72 + vec3(0.05, 0.045, 0.034), crumb * (0.45 + 0.55 * street));
+	}
 
 	// wetness calculation (racing line dries first)
 	float w = clamp(wet * (1.0 - line * 0.5 * (1.0 - wet)), 0.0, 1.0);
@@ -269,31 +285,42 @@ void fragment() {
 	// Painted road edge lines (bright white boundary lines giving crisp road definition)
 	float edge_dist = abs(abs(d) - (half_width - 0.28));
 	// with detail, an antialiased edge as wide as before: crisp up close, no stair-steps far off
-	float line_aa = max(fwidth(d), 0.004);
+	float line_aa = max(ds_fw.x, 0.004);
 	float edge_line = mix(smoothstep(0.09, 0.03, edge_dist), smoothstep(0.06 + line_aa, 0.06 - line_aa, edge_dist), step(0.001, detail)) * (1.0 - w * 0.35);
-	// town paint: faded, scuffed through by the wheels, and gone where the road was patched
-	float paint_wear = mix(1.0, (0.4 + 0.6 * smoothstep(0.3, 0.62, texture(grain, vec2(d * 2.0, s * 0.35) + 0.7).r)) * (1.0 - patch_mask * 0.85), street);
-	float bare = 0.0;
-	for (int i = 0; i < nopaint_count; i++) {
-		vec2 z = nopaint_zones[i].xy;
-		bare = max(bare, smoothstep(z.x, z.x + 4.0, s) * (1.0 - smoothstep(z.y - 4.0, z.y, s)));
+	float center_raw = 0.0;
+	if (half_width >= 3.2 && half_width <= 4.2) {
+		float dash_pattern = step(0.45, fract(s / 5.5));
+		float center_dist = abs(d);
+		center_raw = smoothstep(0.065, 0.02, center_dist) * dash_pattern * (1.0 - w * 0.4);
 	}
-	paint_wear *= 1.0 - bare;
-	edge_line *= paint_wear * (1.0 - cob) * (1.0 - unp);
+	// town paint: faded, scuffed through by the wheels, and gone where the road was patched
+	float paint_wear = 1.0;
+	if (edge_line > 0.001 || center_raw > 0.001) {
+		if (street > 0.001) {
+			paint_wear = mix(1.0, (0.4 + 0.6 * smoothstep(0.3, 0.62, texture(grain, vec2(d * 2.0, s * 0.35) + 0.7).r)) * (1.0 - patch_mask * 0.85), street);
+		}
+		float bare = 0.0;
+		for (int i = 0; i < nopaint_count; i++) {
+			vec2 z = nopaint_zones[i].xy;
+			bare = max(bare, smoothstep(z.x, z.x + 4.0, s) * (1.0 - smoothstep(z.y - 4.0, z.y, s)));
+		}
+		paint_wear *= 1.0 - bare;
+	}
+	float surface_paint = paint_wear * (1.0 - cob) * (1.0 - unp);
+	edge_line *= surface_paint;
 	col = mix(col, vec3(0.92, 0.94, 0.96) * (0.85 + 0.15 * fine), edge_line * 0.9);
 	rough = mix(rough, 0.42, edge_line * 0.9);
 
 	// Subtle dashed road centerline on standard road widths
-	if (half_width >= 3.2 && half_width <= 4.2) {
-		float dash_pattern = step(0.45, fract(s / 5.5));
-		float center_dist = abs(d);
-		float center_line = smoothstep(0.065, 0.02, center_dist) * dash_pattern * (1.0 - w * 0.4) * paint_wear * (1.0 - cob) * (1.0 - unp);
+	if (center_raw > 0.001) {
+		float center_line = center_raw * surface_paint;
 		col = mix(col, vec3(0.90, 0.91, 0.88) * (0.85 + 0.15 * fine), center_line * 0.75);
 		rough = mix(rough, 0.45, center_line * 0.75);
 	}
 
 	// Asphalt aggregate micro-specularity glint in sunlight
-	float glint = pow(fine * micro, 2.0) * (0.12 + 0.28 * (1.0 - rough)) * (1.0 - detail + near_grit);
+	float fm = fine * micro;
+	float glint = (fm * fm) * (0.12 + 0.28 * (1.0 - rough)) * (1.0 - detail + near_grit);
 
 	// sealed cracks and patch seams (black, a little glossy) and open cracks (dark), through the paint
 	float sealed = max(tar, seam * 0.9);
@@ -308,34 +335,41 @@ void fragment() {
 	col *= 1.0 - 0.22 * verge_ao * (1.0 - edge_line * 0.85) * (1.0 - snow * 0.6);
 
 	// wet: standing water pools in the dips, with a crisp capillary damp-darkening halo around puddle rims
-	float pool_noise = broad * 0.7 + mid * 0.3;
-	float pool_val = pool_noise + (w - 0.7) * 0.7 - edge * 0.05;
-	float puddle = smoothstep(0.62, 0.76, pool_val) * step(0.3, w);
-	float puddle_rim = smoothstep(0.50, 0.64, pool_val) * (1.0 - puddle) * smoothstep(0.25, 0.45, w) * (1.0 - snow * 0.8);
-	col *= mix(1.0, 0.52, w);
-	col *= 1.0 - 0.16 * puddle_rim;
-	col = mix(col, col * 0.8, puddle);
-	// a wet sheen, not a mirror: by day the sky would wash the whole road out; after dark the film turns slightly
-	// glossier so lamps reflect cleanly, while keeping roughness high enough that spots do not blow puddles to white
-	rough = mix(rough, mix(0.3, 0.24, night), w);
-	rough = mix(rough, mix(0.1, 0.13, night), puddle);
-	// subtle grazing-angle Fresnel sky/wet-sheen lift on wet roads (uses smooth geometric NORMAL so zero aggregate glitter)
-	float ndv = clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0);
-	float wet_fres = pow(1.0 - ndv, 4.0);
-	float sheen_w = smoothstep(0.25, 0.75, w) * (1.0 - snow * 0.85) * (1.0 - unp * 0.6);
-	vec3 sheen_tint = mix(vec3(0.14, 0.17, 0.21), vec3(0.03, 0.045, 0.07), night);
-	col += sheen_tint * wet_fres * sheen_w * (0.55 + 0.45 * puddle) * 0.52;
-	vec3 flat_n = vec3(0.5, 0.5, 1.0);
-	nmap = mix(nmap, flat_n, w * 0.55 + puddle * 0.45);
-	if (rain > 0.02 && puddle > 0.0) {
-		// raindrop rings on the standing water
-		vec2 rp = wxz * 4.0;
-		vec2 id = floor(rp);
-		vec2 f = fract(rp) - 0.5;
-		float t = fract(TIME * 1.3 + hash12(id) * 7.0);
-		float r = length(f + (vec2(hash12(id + 3.1), hash12(id + 7.7)) - 0.5) * 0.4);
-		float ring = sin((r - t * 0.4) * 60.0) * smoothstep(0.04, 0.0, abs(r - t * 0.4)) * (1.0 - t) * step(hash12(id + 1.3), 0.5);
-		nmap.xy += normalize(f + 1e-4) * ring * 0.12 * rain * puddle;
+	float puddle = 0.0;
+	float wet_fres = 0.0;
+	float sheen_w = 0.0;
+	if (wet > 0.001) {
+		float pool_noise = broad * 0.7 + mid * 0.3;
+		float pool_val = pool_noise + (w - 0.7) * 0.7 - edge * 0.05;
+		puddle = smoothstep(0.62, 0.76, pool_val) * step(0.3, w);
+		float puddle_rim = smoothstep(0.50, 0.64, pool_val) * (1.0 - puddle) * smoothstep(0.25, 0.45, w) * (1.0 - snow * 0.8);
+		col *= mix(1.0, 0.52, w);
+		col *= 1.0 - 0.16 * puddle_rim;
+		col = mix(col, col * 0.8, puddle);
+		// a wet sheen, not a mirror: by day the sky would wash the whole road out; after dark the film turns slightly
+		// glossier so lamps reflect cleanly, while keeping roughness high enough that spots do not blow puddles to white
+		rough = mix(rough, mix(0.3, 0.24, night), w);
+		rough = mix(rough, mix(0.1, 0.13, night), puddle);
+		// subtle grazing-angle Fresnel sky/wet-sheen lift on wet roads (uses smooth geometric NORMAL so zero aggregate glitter)
+		float ndv = clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0);
+		float one_m_ndv = 1.0 - ndv;
+		float f2 = one_m_ndv * one_m_ndv;
+		wet_fres = f2 * f2;
+		sheen_w = smoothstep(0.25, 0.75, w) * (1.0 - snow * 0.85) * (1.0 - unp * 0.6);
+		vec3 sheen_tint = mix(vec3(0.14, 0.17, 0.21), vec3(0.03, 0.045, 0.07), night);
+		col += sheen_tint * wet_fres * sheen_w * (0.55 + 0.45 * puddle) * 0.52;
+		vec3 flat_n = vec3(0.5, 0.5, 1.0);
+		nmap = mix(nmap, flat_n, w * 0.55 + puddle * 0.45);
+		if (rain > 0.02 && puddle > 0.0) {
+			// raindrop rings on the standing water
+			vec2 rp = wxz * 4.0;
+			vec2 id = floor(rp);
+			vec2 f = fract(rp) - 0.5;
+			float t = fract(TIME * 1.3 + hash12(id) * 7.0);
+			float r = length(f + (vec2(hash12(id + 3.1), hash12(id + 7.7)) - 0.5) * 0.4);
+			float ring = sin((r - t * 0.4) * 60.0) * smoothstep(0.04, 0.0, abs(r - t * 0.4)) * (1.0 - t) * step(hash12(id + 1.3), 0.5);
+			nmap.xy += normalize(f + 1e-4) * ring * 0.12 * rain * puddle;
+		}
 	}
 
 	if (snow > 0.01) {
@@ -351,7 +385,7 @@ void fragment() {
 	ALBEDO = col;
 	ROUGHNESS = clamp(rough, 0.02, 1.0);
 	METALLIC = 0.0;
-	SPECULAR = mix(0.35, mix(0.42, 0.38, night), w) + wet_fres * sheen_w * 0.10 * (1.0 - night * 0.75) + spark * 0.35;
+	SPECULAR = mix(0.48, mix(0.42, 0.38, night), w) + wet_fres * sheen_w * 0.10 * (1.0 - night * 0.75) + spark * 0.35;
 	NORMAL_MAP = nmap;
 	NORMAL_MAP_DEPTH = use_textures ? 1.0 : 0.6;
 }

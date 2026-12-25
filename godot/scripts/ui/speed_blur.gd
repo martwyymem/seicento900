@@ -4,6 +4,7 @@ extends CanvasLayer
 
 var _rect: ColorRect
 var _mat: ShaderMaterial
+var _last_strength := -1.0
 
 func _ready() -> void:
 	layer = -1
@@ -20,6 +21,9 @@ func _process(_delta: float) -> void:
 	if _rect == null:
 		return
 	var on := GfxFx.speed_blur and GfxFx.blur > 0.01
-	_rect.visible = on
-	if on:
-		_mat.set_shader_parameter("strength", GfxFx.blur)
+	var became_visible := on and not _rect.visible
+	if _rect.visible != on:
+		_rect.visible = on
+	if on and (became_visible or absf(GfxFx.blur - _last_strength) > 0.005):
+		_last_strength = GfxFx.blur
+		_mat.set_shader_parameter("strength", _last_strength)

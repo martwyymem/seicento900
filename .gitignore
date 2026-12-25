@@ -22,3 +22,6 @@ tools/open_world/cache/brzeszcze_gugik.json
 
 # per-agent user:// folders for isolated test runs (tools/release_gate.sh, worktree delegates)
 .gate_home*/
+
+# local MP3 listening drafts written by tools/music/encode_soundtrack.sh (WRITE_DRAFTS=1); never commit
+tools/music/drafts/

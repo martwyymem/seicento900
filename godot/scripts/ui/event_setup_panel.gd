@@ -1116,38 +1116,10 @@ func _selector_row(parent: Control, label_text: String, options: Array, key: Str
 	return sel
 
 func _style_action_button(b: Button, accent: Color, primary: bool) -> void:
-	var hot := HudLayout.neon_hot()
-	var is_ps1 := CmrStyle.skin == "ps1"
-	var glow := 0 if is_ps1 else 8
-	if primary:
-		var n := CmrStyle._neon_ctrl_box(accent.darkened(0.22), accent, 4, 2, glow)
-		var h := CmrStyle._neon_ctrl_box(accent, accent.lightened(0.25), 4, 2, glow)
-		var p := CmrStyle._neon_ctrl_box(accent.lightened(0.15), Color.WHITE, 4, 2, glow)
-		b.add_theme_stylebox_override("normal", n)
-		b.add_theme_stylebox_override("hover", h)
-		b.add_theme_stylebox_override("pressed", p)
-		b.add_theme_stylebox_override("focus", CmrStyle._focus_box())
-		b.add_theme_color_override("font_color", Color.WHITE)
-		b.add_theme_color_override("font_hover_color", CmrStyle.INK)
-		b.add_theme_color_override("font_pressed_color", CmrStyle.INK)
-		b.add_theme_color_override("font_focus_color", Color.WHITE)
-	else:
-		var n := CmrStyle._neon_ctrl_box(HudLayout.glass_plate(0.86), Color(CmrStyle.MUTED, 0.5), 4, 1, 0)
-		var h := CmrStyle._neon_ctrl_box(HudLayout.glass_plate(0.94).lightened(0.08), hot, 4, 2, glow)
-		b.add_theme_stylebox_override("normal", n)
-		b.add_theme_stylebox_override("hover", h)
-		b.add_theme_stylebox_override("pressed", h)
-		b.add_theme_stylebox_override("focus", CmrStyle._focus_box())
-		b.add_theme_color_override("font_color", CmrStyle.TEXT)
-		b.add_theme_color_override("font_hover_color", Color.WHITE)
-		b.add_theme_color_override("font_focus_color", Color.WHITE)
+	CmrStyle.style_action_button(b, accent, primary)
 
 func _rule(col: Color) -> ColorRect:
-	var r := ColorRect.new()
-	r.color = Color(col, 0.45)
-	r.custom_minimum_size.y = 2.0
-	r.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	return r
+	return CmrStyle.make_rule(col, 0.45, 2.0)
 
 static func _text(t: String, fsize: int, color: Color, weight := 700, italic := false) -> Label:
 	var l := Label.new()
@@ -1352,28 +1324,12 @@ func _rebuild_grid_view() -> void:
 func _on_setting_changed(key: String) -> void:
 	if _syncing:
 		return
-	var p := DifficultyProfile.clean(DifficultyProfile.current)
 	var sel := controls[key] as MenuSelector
-	match key:
-		"step":
-			p.step = clampi(sel.selected, 0, DifficultyProfile.STEPS.size() - 1)
-		"preset":
-			var idx := sel.selected
-			if idx < 0 or idx >= DifficultyProfile.PRESET_KEYS.size():
-				_sync_from_profile()
-				return
-			p = DifficultyProfile.with_preset(p, DifficultyProfile.PRESET_KEYS[idx])
-		"shifting":
-			p.shifting = "manual" if sel.selected == 1 else "auto"
-		"line":
-			p.line = DifficultyProfile.LINE_MODES[clampi(sel.selected, 0, DifficultyProfile.LINE_MODES.size() - 1)]
-		"damage":
-			p.damage = DifficultyProfile.DAMAGE_MODES[clampi(sel.selected, 0, DifficultyProfile.DAMAGE_MODES.size() - 1)]
-		"recover":
-			p.recover = sel.selected == 1
-		_:
-			p[key] = sel.selected == 1
-	DifficultyProfile.current = DifficultyProfile.clean(p)
+	var p := DifficultyProfile.apply_control(DifficultyProfile.current, key, sel.selected)
+	if p.is_empty():
+		_sync_from_profile()
+		return
+	DifficultyProfile.current = p
 	DifficultyProfile.save_profile(save_file)
 	_sync_from_profile()
 	profile_changed.emit()
@@ -1381,18 +1337,11 @@ func _on_setting_changed(key: String) -> void:
 func _sync_from_profile() -> void:
 	var p := DifficultyProfile.clean(DifficultyProfile.current)
 	_syncing = true
-	(controls.step as MenuSelector).select(int(p.step))
-	(controls.preset as MenuSelector).select(DifficultyProfile.preset_index(p))
-	(controls.shifting as MenuSelector).select(1 if String(p.shifting) == "manual" else 0)
-	(controls.line as MenuSelector).select(maxi(DifficultyProfile.LINE_MODES.find(String(p.line)), 0))
-	(controls.damage as MenuSelector).select(maxi(DifficultyProfile.DAMAGE_MODES.find(String(p.damage)), 0))
-	(controls.recover as MenuSelector).select(1 if bool(p.recover) else 0)
-	for k in DifficultyProfile.AID_KEYS:
-		(controls[k] as MenuSelector).select(1 if bool(p[k]) else 0)
+	for key in ["step", "preset", "shifting", "line", "damage", "recover"] + DifficultyProfile.AID_KEYS:
+		(controls[key] as MenuSelector).select(DifficultyProfile.control_index(p, key))
 	_syncing = false
 
-	var mult := DifficultyProfile.fan_multiplier(p)
-	var fan_str := "×%.2f  %s" % [mult, DifficultyProfile.fan_text(p).to_upper()]
+	var fan_str := DifficultyProfile.fan_badge(p)
 	fans_label.text = fan_str
 	if sub_fans_label != null:
 		sub_fans_label.text = fan_str

@@ -244,7 +244,8 @@ func step(dt: float, p: Vector2, pv: float, car: RaceCar = null, hint_s := -1.0)
 	var w0 := me.yaw_rate
 	_acc += dt
 	var steps := 0
-	while _acc >= DT and steps < 30:
+	var sim_t0 := Time.get_ticks_usec()
+	while _acc >= DT and steps < 12:
 		_acc -= DT
 		steps += 1
 		race.step(DT, _input)
@@ -253,7 +254,9 @@ func step(dt: float, p: Vector2, pv: float, car: RaceCar = null, hint_s := -1.0)
 		_park()
 		if knockout and lap_length > 0.0:
 			_knock_out()
-	if steps >= 30:
+		if Time.get_ticks_usec() - sim_t0 >= 10000:
+			break
+	if _acc >= DT:
 		_acc = 0.0
 	if car != null:
 		car.x += me.x - x0

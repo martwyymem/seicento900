@@ -46,7 +46,12 @@ var hidden := {} ## category id -> true while switched off
 var panel_open := false ## the side panel: filters on top, the list of what is shown under them
 var focus := 0 ## panel row with the pad / keys: 0..CATS.size()-1 the filters, then the items
 var pad := false ## the last input came from a pad (picks the hint)
-var markers: Array = [] ## the HUD's marker dictionaries (read defensively: any key may be missing)
+var markers: Array = []: ## the HUD's marker dictionaries (read defensively: any key may be missing)
+	set(v):
+		if not is_same(markers, v):
+			markers = v
+			_list_dirty = true
+			_counts_dirty = true
 var sel := 0
 var car_pos := Vector2.ZERO
 var route := PackedVector2Array()
@@ -56,6 +61,13 @@ var _press := Vector2.ZERO
 var _pressed := false
 var _drag_moved := 0.0
 var _list_cache: Array = []
+var _list_dirty := true
+var _cache_hidden_sig := -1
+var _cache_markers_n := -1
+var _cache_car_pos := Vector2(INF, INF)
+var _counts_cache: Dictionary = {}
+var _counts_dirty := true
+var _cache_counts_n := -1
 
 # ================================================================================================ the maths
 
@@ -257,6 +269,7 @@ func open(b: Rect2, sz: Vector2, car: Vector2) -> void:
 	anchor_px = size * 0.5
 	panel_open = false
 	focus = 0
+	invalidate_cache()
 
 func set_size(sz: Vector2) -> void:
 	size = sz
@@ -346,25 +359,53 @@ func snap() -> void:
 
 # ================================================================================================ filters and list
 
+func invalidate_cache() -> void:
+	_list_dirty = true
+	_counts_dirty = true
+
+func _hidden_sig() -> int:
+	var m := hidden.size() << 8
+	for i in CATS.size():
+		if hidden.has(CATS[i].id):
+			m |= 1 << i
+	return m
+
 func set_hidden(list: Array) -> void:
 	hidden.clear()
 	for id in list:
 		hidden[str(id)] = true
+	_list_dirty = true
 
 func toggle_category(id: String) -> void:
 	if hidden.has(id):
 		hidden.erase(id)
 	else:
 		hidden[id] = true
+	_list_dirty = true
 	filters_changed.emit(hidden.keys())
 	# a hidden marker can't stay the one selected
 	if sel >= 0 and sel < markers.size() and not shown(markers[sel], hidden):
-		var l := items(markers, hidden, car_pos)
+		var l := current_items()
 		if not l.is_empty():
 			select(int(l[0].i), false)
 
 func current_items() -> Array:
-	return items(markers, hidden, car_pos)
+	var hsig := _hidden_sig()
+	if _list_dirty or hsig != _cache_hidden_sig or markers.size() != _cache_markers_n \
+			or car_pos.distance_squared_to(_cache_car_pos) > 0.25:
+		_list_cache = items(markers, hidden, car_pos)
+		_list_dirty = false
+		_cache_hidden_sig = hsig
+		_cache_markers_n = markers.size()
+		_cache_car_pos = car_pos
+	return _list_cache
+
+func current_counts() -> Dictionary:
+	if _counts_dirty or markers.size() != _cache_counts_n:
+		_counts_cache = counts(markers)
+		_counts_dirty = false
+		_cache_counts_n = markers.size()
+	return _counts_cache
 
 func select(i: int, go := true) -> void:
 	sel = i

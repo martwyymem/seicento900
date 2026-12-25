@@ -28,4 +28,7 @@ window/stretch/aspect="expand"
 
 [rendering]
 
+lights_and_shadows/positional_shadow/atlas_size=0
+reflections/reflection_atlas/reflection_size=128
+reflections/reflection_atlas/reflection_count=4
 textures/vram_compression/import_etc2_astc=true

@@ -29,10 +29,13 @@ const TERRAIN_CHUNK := 32 ## quads per chunk side
 const CHUNK := 256.0 ## m: buildings and street batches
 const TREE_CHUNK := 128.0
 const SMALL_CHUNK := 128.0 ## m: cells of the distance-culled small things (fences, garden beds, parked cars)
-const IMPOSTOR_CHUNK := 512.0
+const IMPOSTOR_CHUNK := 256.0
 const TREE_NEAR := 380.0 ## m: full tree meshes this far, impostors beyond
 const TREE_FAR := 1800.0
+const BUILDING_RANGE := 2400.0 ## m: building chunk cull distance at draw scale 1
 var _ranged: Array = [] ## [instance, its range at draw scale 1] for set_draw_scale
+var _tree_shadow_proxies: Array[MultiMeshInstance3D] = [] ## 60-tri shadow-only near-tree proxies (hidden on Low preset)
+var _tree_impostors: Array[MultiMeshInstance3D] = [] ## far tree cards (visibility_range_begin tracks draw_scale)
 var _impostor_mat: StandardMaterial3D
 var draw_scale := 1.0
 const ROAD_LIFT := TownMap.ROAD_LIFT ## streets sit this far over the ground (TownMap.road_lift): the car rides on it, and the bigger road wins at a junction
@@ -970,7 +973,7 @@ func _street_meshes() -> Array:
 	for ch: Dictionary in job.chunks:
 		recs.append([(ch.road as MeshBatch).commit(), STREET_ROAD, false])
 		if not (ch.kerb as MeshBatch).is_empty():
-			recs.append([(ch.kerb as MeshBatch).commit(), STREET_KERB, true])
+			recs.append([(ch.kerb as MeshBatch).commit(), STREET_KERB, false])
 		if not (ch.deck as MeshBatch).is_empty():
 			recs.append([(ch.deck as MeshBatch).commit(), STREET_DECK, true])
 		if not (ch.bank as MeshBatch).is_empty():
@@ -1321,12 +1324,12 @@ func _street_road(ch: Dictionary, ri: int, node_width: Dictionary, node_roads: D
 ## proud of the lawn like a concrete barrier.
 func _build_pavements(recs: Array, paves: Array) -> void:
 	for pv: Dictionary in paves:
-		recs.append([(pv.batch as MeshBatch).commit(), STREET_PAVEMENT, true])
+		recs.append([(pv.batch as MeshBatch).commit(), STREET_PAVEMENT, false])
 	# (the verges' batches in the order the shapes first made one)
 	var verged := paves.filter(func(pv: Dictionary) -> bool: return pv.verge != null)
 	verged.sort_custom(func(x: Dictionary, y: Dictionary) -> bool: return int(x.first_verge) < int(y.first_verge))
 	for pv: Dictionary in verged:
-		recs.append([(pv.verge as MeshBatch).commit(), STREET_BANK, true])
+		recs.append([(pv.verge as MeshBatch).commit(), STREET_BANK, false])
 
 ## Pavement shape `poly` (pave_polys[pi]) into its chunk's batches (pv: batch, and verge once one is needed).
 func _pavement_poly(pv: Dictionary, poly: PackedVector2Array, pi: int) -> void:
@@ -1752,6 +1755,9 @@ func build_tunnels() -> void:
 		light.light_energy = 1.6
 		light.omni_range = maxf(hb, 6.0) + 6.0
 		light.shadow_enabled = false
+		light.distance_fade_enabled = true
+		light.distance_fade_begin = 90.0
+		light.distance_fade_length = 30.0
 		light.position = at.call(0.0, 0.0, roof - 0.5)
 		group.add_child(light)
 	_add_passage_linings(passages, mb, lb, group, face, lining)
@@ -2040,6 +2046,9 @@ func _add_passage_linings(passages: Array, mb: MeshBatch, lb: MeshBatch, group: 
 		light.light_energy = 1.4
 		light.omni_range = maxf(span, 4.0) + 5.0
 		light.shadow_enabled = false
+		light.distance_fade_enabled = true
+		light.distance_fade_begin = 90.0
+		light.distance_fade_length = 30.0
 		light.position = Vector3(cen.x, y_clear - 0.45, cen.y)
 		group.add_child(light)
 
@@ -2570,7 +2579,10 @@ func build_buildings() -> void:
 			for bi: int in mesh:
 				map.set_building_faces(bi, mesh[bi])
 			continue
-		_add_mesh(group, mesh, mat)
+		var inst := _add_mesh(group, mesh, mat)
+		inst.visibility_range_end = BUILDING_RANGE * draw_scale
+		inst.visibility_range_end_margin = 80.0
+		_ranged.append([inst, BUILDING_RANGE])
 
 ## The buildings' meshes, one per CHUNK square (cached as the "buildings" step).
 func _building_meshes() -> Array:
@@ -3303,6 +3315,8 @@ func build_trees() -> void:
 	foliage.shader = FOLIAGE_SHADER
 	foliage.set_shader_parameter("grain", WORLD.noise_texture("grain"))
 	foliage.set_shader_parameter("linear_colors", true)
+	foliage.set_shader_parameter("variety", 1.0)
+	foliage.set_shader_parameter("translucency", 0.45)
 	wet_materials.append(foliage)
 	var impostor_mat := _impostor_material()
 	_impostor_mat = impostor_mat
@@ -3412,14 +3426,25 @@ func _add_trees(group: Node3D, species: String, buf: PackedFloat32Array, count: 
 		quad: Mesh, impostor_mat: Material) -> void:
 	if species != "":
 		var mmi := _multimesh_buffer(group, meshes[species], buf, count, true, foliage)
-		mmi.visibility_range_end = TREE_NEAR
+		mmi.visibility_range_end = TREE_NEAR * draw_scale
 		mmi.visibility_range_end_margin = 40.0
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_DISABLED
 		_ranged.append([mmi, TREE_NEAR])
-		mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+		var proxy_mesh: Mesh = SURROUNDINGS._tree_proxy(species, meshes[species])
+		var twin := _multimesh_buffer(group, proxy_mesh, buf, count, true, SURROUNDINGS._tree_proxy_material)
+		twin.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+		twin.visibility_range_end = TREE_NEAR * draw_scale
+		twin.visibility_range_end_margin = 40.0
+		twin.visible = draw_scale > 0.65
+		_ranged.append([twin, TREE_NEAR])
+		_tree_shadow_proxies.append(twin)
 	else:
 		var imp := _multimesh_buffer(group, quad, buf, count, true, impostor_mat)
-		imp.visibility_range_end = TREE_FAR + IMPOSTOR_CHUNK
+		imp.visibility_range_begin = maxf(0.0, TREE_NEAR * draw_scale - 50.0 - 182.0)
+		imp.visibility_range_end = (TREE_FAR + IMPOSTOR_CHUNK) * draw_scale
 		_ranged.append([imp, TREE_FAR + IMPOSTOR_CHUNK])
+		_tree_impostors.append(imp)
 		imp.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
 ## Plot fences are baked as short independent segments so gaps remain clear for driveways.
@@ -3441,17 +3466,20 @@ func build_fences() -> void:
 	var panels := _multimesh_cells(group, fence[0], cells, false, null, 280.0)
 	for k in panels.size():
 		panels[k].name = "PlotFencePanels" if k == 0 else "PlotFencePanels%d" % k
+		panels[k].cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	# Low shrubs on selected boundaries soften the hard edges and make garden rows read from the street.
 	var bush := _bush_mesh() if recs[1] == true else null
 	if bush != null:
-		_multimesh_cells(group, bush, recs[2], false, null, 320.0)
+		for bm in _multimesh_cells(group, bush, recs[2], false, null, 320.0):
+			bm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	# Simple dark soil rectangles inside home gardens and the mapped allotments.
 	var bed_mesh := BoxMesh.new()
 	bed_mesh.size = Vector3.ONE
 	var soil := StandardMaterial3D.new()
 	soil.albedo_color = Color(0.22, 0.14, 0.075)
 	soil.roughness = 1.0
-	_multimesh_cells(group, bed_mesh, recs[3], false, soil, 240.0)
+	for gm in _multimesh_cells(group, bed_mesh, recs[3], false, soil, 240.0):
+		gm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
 var _bush: Variant = false ## _bush_mesh(): false until looked up, then the Mesh or null
 
@@ -3640,6 +3668,14 @@ func set_draw_scale(k: float) -> void:
 		var inst: GeometryInstance3D = pair[0]
 		if is_instance_valid(inst):
 			inst.visibility_range_end = float(pair[1]) * k
+	var show_tree_shadows := k > 0.65
+	for twin in _tree_shadow_proxies:
+		if is_instance_valid(twin):
+			twin.visible = show_tree_shadows
+	var imp_begin := maxf(0.0, TREE_NEAR * k - 50.0 - 182.0)
+	for imp in _tree_impostors:
+		if is_instance_valid(imp):
+			imp.visibility_range_begin = imp_begin
 	if _impostor_mat:
 		_impostor_mat.distance_fade_min_distance = TREE_NEAR * k - 50.0
 		_impostor_mat.distance_fade_max_distance = TREE_NEAR * k - 5.0
@@ -3711,6 +3747,8 @@ func build_vegetation() -> void:
 		_vegetation = veg
 		if not is_equal_approx(draw_scale, 1.0):
 			veg.set_draw_scale(draw_scale)
+		for m in veg.weather_materials():
+			wet_materials.append(m)
 		root.add_child(veg)
 	else:
 		veg.free()
@@ -3806,10 +3844,12 @@ func _cached_props() -> Dictionary:
 	return hit[0]
 
 ## The instances of a _chunk_cells() result as MultiMeshInstance3Ds named name, name1, name2... (as _place_many names them).
-func _place_cells(parent: Node3D, name: String, mesh: Mesh, cells: Array, colors: bool, mat: Material, range_end: float) -> void:
+func _place_cells(parent: Node3D, name: String, mesh: Mesh, cells: Array, colors: bool, mat: Material, range_end: float, shadows := true) -> void:
 	var nodes := _multimesh_cells(parent, mesh, cells, colors, mat, range_end)
 	for k in nodes.size():
 		nodes[k].name = name if k == 0 else "%s%d" % [name, k]
+		if not shadows:
+			nodes[k].cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
 func _build_lamps(group: Node3D, hit := {}, fresh := {}) -> void:
 	var mesh_xf := _model("Streetlamp", _fallback_lamp)
@@ -3821,7 +3861,7 @@ func _build_lamps(group: Node3D, hit := {}, fresh := {}) -> void:
 	lamp_spots = made.lamp_spots
 	lamp_dirs = made.lamp_dirs
 	_lamp_cells = made.lamp_grid
-	_place_cells(group, "Streetlamps", lamp_mesh, made.lamps, false, null, LAMP_RANGE)
+	_place_cells(group, "Streetlamps", lamp_mesh, made.lamps, false, null, LAMP_RANGE, false)
 
 ## The glowing lamp-head material the open world drives at night (made once, here).
 func _new_lamp_material() -> StandardMaterial3D:

@@ -24,6 +24,7 @@ func run() -> Array:
 	_crossing(errors)
 	_signals(errors)
 	_fleet_models(errors)
+	_split_cadence_and_cum(errors)
 	completed = true
 	return errors
 
@@ -384,4 +385,43 @@ func _signals(errors: Array[String]) -> void:
 	if not through:
 		errors.append("on green the car didn't drive on (s %.1f, line at %.1f)" % [float(c.s), line_s])
 	map.signal_t = 0.0
+	_free(tr)
+
+## 30 Hz step_ai + 120 Hz step_contact + per-frame interpolated sync_visuals, plus _point_on_cum parity.
+func _split_cadence_and_cum(errors: Array[String]) -> void:
+	var st := _straights(180.0)
+	if st.is_empty():
+		errors.append("no straight edge for split cadence test")
+		return
+	var tr := Traffic.new(map, Node3D.new(), null)
+	var pick: Array = st[0]
+	var pts := tr._edge_points(pick[1])
+	var cum := Traffic._poly_cum(pts)
+	var total := Traffic._poly_len(pts)
+	for frac in [0.0, 0.25, 0.5, 0.85, 1.0]:
+		var s := total * float(frac)
+		var a := Traffic._point_on(pts, s)
+		var b := Traffic._point_on_cum(pts, cum, s)
+		if (a[0] as Vector2).distance_to(b[0] as Vector2) > 0.01:
+			errors.append("_point_on_cum mismatch at s=%.1f (%.3f m)" % [s, (a[0] as Vector2).distance_to(b[0] as Vector2)])
+	var c := _car(tr, pick[0], pick[1], 10.0, 12.0)
+	c.prev_pos = c.pos
+	c.prev_y = c.y
+	c.prev_heading = c.heading
+	var near_player := FreeCar.new(map)
+	near_player.place(c.pos + Vector2(180.0, 0.0), 0.0)
+	var p0: Vector2 = c.pos
+	tr.step_ai(OpenWorld.AI_TICK, near_player)
+	var p1: Vector2 = c.pos
+	if p1.distance_to(p0) < 0.1:
+		errors.append("step_ai at 30 Hz did not advance car (moved %.3f m)" % p1.distance_to(p0))
+	tr.sync_visuals(0.5)
+	var mid_node: Vector3 = (c.node as Node3D).position
+	var expected_mid := p0.lerp(p1, 0.5)
+	if Vector2(mid_node.x, mid_node.z).distance_to(expected_mid) > 0.05:
+		errors.append("sync_visuals(0.5) did not interpolate halfway (err %.3f m)" % Vector2(mid_node.x, mid_node.z).distance_to(expected_mid))
+	tr.sync_visuals(1.0)
+	var end_node: Vector3 = (c.node as Node3D).position
+	if Vector2(end_node.x, end_node.z).distance_to(p1) > 0.01:
+		errors.append("sync_visuals(1.0) did not land on simulated pos (err %.3f m)" % Vector2(end_node.x, end_node.z).distance_to(p1))
 	_free(tr)

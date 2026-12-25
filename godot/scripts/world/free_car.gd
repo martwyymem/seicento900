@@ -58,9 +58,20 @@ var surface := Physics.SURF_TRACK ## under the car's centre
 var road := {} ## the road under the car's centre ({} off road)
 var tilt := Basis() ## the ground's slope under the car, for the visual
 var _surface_fn: Callable
+var _is_real_map := false ## false for mock TownMap subclasses in unit tests
+var _hit_sup := TownMap.RoadHit.new() ## scratch for support()
+var _hit_beside := TownMap.RoadHit.new() ## scratch for support() shoulder check
+var _hit_surf := TownMap.RoadHit.new() ## scratch for _surface_at()
+var _ws_cache := PackedInt32Array([0, 0, 0, 0]) ## cached wheel_surfaces() for same frame pose
+var _ws_x := NAN
+var _ws_y := NAN
+var _ws_h := NAN
+var _ws_z := NAN
+var _ws_flags := -1
 
 func _init(town: TownMap, car_model: CarModel = null) -> void:
 	map = town
+	_is_real_map = town != null and town.get_script() == TownMap
 	model = car_model if car_model else CarModel.new()
 	phys = Physics.new(model)
 	car = RaceCar.new()
@@ -137,24 +148,46 @@ func speed_kmh() -> float:
 ## that lift (the ground, a deck, a kerb KERB_H high): the slope under the car and so gravity, unchanged by the lift's
 ## ramp at a street's edge.
 func support(x: float, y: float, lifted := true) -> float:
-	var g := map.ground(x, y)
+	var g0 := map.ground(x, y)
+	var g := g0
 	# the drawn terrain: ponds and river beds slope down their banks (a dyke track through the fishponds stays up)
-	var lowest := map.road_at(x, y)
-	if lowest.is_empty():
+	var has_lowest := false
+	var low_road := -1
+	var low_deck := 0.0
+	var low_level := 0.0
+	if _is_real_map:
+		has_lowest = map.road_at_hit(x, y, _hit_sup)
+		if has_lowest:
+			low_road = _hit_sup.road
+			low_deck = _hit_sup.deck
+			low_level = _hit_sup.level
+	else:
+		var lowest := map.road_at(x, y)
+		if not lowest.is_empty():
+			has_lowest = true
+			low_road = int(lowest.road)
+			low_deck = float(lowest.deck)
+			low_level = float(lowest.get("level", 0.0))
+	if not has_lowest:
 		g = map.terrain(x, y) + (map.pave_top_at(x, y) if lifted else map.kerb_at(x, y))
-	if not lowest.is_empty() and float(lowest.deck) <= 0.05:
-		g += float(lowest.get("level", 0.0)) # a track along a hillside is levelled across (TownMap.level_extra)
+	elif low_deck <= 0.05:
+		g += low_level # a track along a hillside is levelled across (TownMap.level_extra)
 	var g_bare := g # what a raised road's deck stands on
-	if lifted and not lowest.is_empty() and float(lowest.deck) <= 0.05:
+	if lifted and has_lowest and low_deck <= 0.05:
 		# a street on the ground is drawn road_lift over it (the tyres rest on it, not in it); a raised road's deck
 		# below carries its own lift
-		g += map.road_lift(int(lowest.road))
-	elif lifted and lowest.is_empty() and map.kerb_at(x, y) == 0.0:
+		g += map.road_lift(low_road)
+	elif lifted and not has_lowest and map.kerb_at(x, y) == 0.0:
 		# beside a street: its gravel shoulder runs down to the ground
-		var beside := map.road_at(x, y, -INF, TownMap.SHOULDER)
-		if not beside.is_empty() and float(beside.deck) <= 0.05:
-			var over := absf(float(beside.dist)) - float(beside.half)
-			g += (map.road_lift(int(beside.road)) + float(beside.get("level", 0.0))) * (1.0 - smoothstep(0.0, TownMap.SHOULDER, over))
+		if _is_real_map:
+			if map.road_at_hit(x, y, _hit_beside, -INF, TownMap.SHOULDER) and _hit_beside.deck <= 0.05:
+				var over := absf(_hit_beside.dist) - _hit_beside.half
+				g += (map.road_lift(_hit_beside.road) + _hit_beside.level) * (1.0 - smoothstep(0.0, TownMap.SHOULDER, over))
+		else:
+			var beside := map.road_at(x, y, -INF, TownMap.SHOULDER)
+			if not beside.is_empty() and float(beside.deck) <= 0.05:
+				var over := absf(float(beside.dist)) - float(beside.half)
+				g += (map.road_lift(int(beside.road)) + float(beside.get("level", 0.0))) * (1.0 - smoothstep(0.0, TownMap.SHOULDER, over))
 	# a railway embankment is solid earth: the car rides up its 1:1.5 slopes like a road embankment's, and a cut's
 	# vertical face (or a steep step onto one) stops it (_vertical). Not in an underpass's cut, where the street runs.
 	var bank := map.rail_bank(x, y)
@@ -164,15 +197,17 @@ func support(x: float, y: float, lifted := true) -> float:
 	var best_d := absf(g - z)
 	# a raised road that is no bridge stands on a solid embankment: where it is the lowest road on the spot the bare
 	# ground under it is out of reach, or a car at the foot of a ramp stays down there while the road rises over it
-	if not lowest.is_empty() and float(lowest.deck) > 0.05 and map.road_bridge[int(lowest.road)] != 1:
+	if has_lowest and low_deck > 0.05 and map.road_bridge[low_road] != 1:
 		best_d = INF
 	var decks := map.decks_at(x, y, TownMap.DRIVE_REACH)
+	if decks.is_empty():
+		return best
 	# under the end span of a low bridge (less than LOW_BRIDGE over the ground: Most Bronisław's 2.2 m) there is no room
 	# for a car: that is the abutment, the ground there is no surface and the deck's side is a wall
-	var low_deck := -INF
+	var low_deck_h := -INF
 	for d in decks:
-		if d[5] and d[7] and float(d[2]) <= 0.0 and map.ground(x, y) + float(d[1]) - map.terrain(x, y) < LOW_BRIDGE:
-			low_deck = maxf(low_deck, g_bare + float(d[1]) + (map.road_lift(int(d[0])) if lifted else 0.0))
+		if d[5] and d[7] and float(d[2]) <= 0.0 and g0 + float(d[1]) - map.terrain(x, y) < LOW_BRIDGE:
+			low_deck_h = maxf(low_deck_h, g_bare + float(d[1]) + (map.road_lift(int(d[0])) if lifted else 0.0))
 	# on a raised road's own carriageway another road's side slope is no surface (a junction of two embankments)
 	var on_solid := false
 	for d in decks:
@@ -191,7 +226,7 @@ func support(x: float, y: float, lifted := true) -> float:
 			# beyond a raised road's edge the earth embankment falls away, it is no plane at deck height
 			deck = maxf(0.0, deck - over / TownMap.EMBANKMENT)
 		# a bridge's deck stands on the ground's height, not on the pond or river bed sunk under it (out to its parapet)
-		var base := maxf(map.ground(x, y), g_bare) if d[5] else g_bare
+		var base := maxf(g0, g_bare) if d[5] else g_bare
 		var h: float = base + deck + (map.road_lift(int(d[0])) * (1.0 - smoothstep(0.0, TownMap.LIFT_RAMP, float(d[2]))) if lifted else 0.0)
 		if h - z > UNDER_DECK:
 			continue # a bridge overhead
@@ -201,7 +236,7 @@ func support(x: float, y: float, lifted := true) -> float:
 			best = h
 	# beside a raised road (no bridge) its embankment is solid earth sloping 1:EMBANKMENT to the ground, as drawn: the
 	# ground there is the slope, so a car that runs off a ramp's side drives back up it instead of meeting a wall
-	if lowest.is_empty(): # (not on another street's carriageway, which keeps its own level)
+	if not has_lowest: # (not on another street's carriageway, which keeps its own level)
 		for d in decks:
 			if not d[5] and not d[6] and float(d[2]) >= 0.0 and float(d[1]) > 0.05: # (sideways: no cone past its end)
 				var slope := maxf(0.0, float(d[1]) - float(d[2]) / TownMap.EMBANKMENT)
@@ -209,18 +244,29 @@ func support(x: float, y: float, lifted := true) -> float:
 					var hs := g_bare + slope + (map.road_lift(int(d[0])) * (1.0 - smoothstep(0.0, TownMap.LIFT_RAMP, float(d[2]))) if lifted else 0.0)
 					if hs > best and hs - z < UNDER_DECK:
 						best = hs
-	return maxf(best, low_deck)
+	return maxf(best, low_deck_h)
 
 func _surface_at(x: float, y: float) -> int:
 	if airborne:
 		return Physics.SURF_GRAVEL
 	if monster and not in_water:
 		return Physics.SURF_TRACK
+	if in_water:
+		return Physics.SURF_GRAVEL
+	if _is_real_map:
+		if not map.road_at_hit(x, y, _hit_surf, z) or absf(_hit_surf.height - z) > 1.2:
+			if map.kerb_at(x, y) > 0.0 and z < map.ground(x, y) + 0.6:
+				return Physics.SURF_ASPHALT # a pavement grips like tarmac
+			return Physics.SURF_GRASS
+		if absf(_hit_surf.dist) > _hit_surf.half + 0.25:
+			return Physics.SURF_GRASS
+		match _hit_surf.surface:
+			2: return Physics.SURF_GRAVEL_ROAD if _hit_surf.gravel != 0 else Physics.SURF_DIRT
+			1: return Physics.SURF_ASPHALT
+		return Physics.SURF_TRACK
 	var hit := map.road_at(x, y, z)
 	if not hit.is_empty() and absf(float(hit.height) - z) > 1.2:
 		hit = {}
-	if in_water:
-		return Physics.SURF_GRAVEL
 	if hit.is_empty() and map.kerb_at(x, y) > 0.0 and z < map.ground(x, y) + 0.6:
 		return Physics.SURF_ASPHALT # a pavement grips like tarmac
 	return map.surface_of(hit)
@@ -228,14 +274,21 @@ func _surface_at(x: float, y: float) -> int:
 ## What each wheel stands on (Physics.SURF_*, front left, front right, rear left, rear right), for the sounds and
 ## the dust; the physics asks the same per wheel in its step.
 func wheel_surfaces() -> PackedInt32Array:
-	var out := PackedInt32Array()
+	var flags := (1 if airborne else 0) | (2 if monster else 0) | (4 if in_water else 0)
+	if _is_real_map and car.x == _ws_x and car.y == _ws_y and car.heading == _ws_h and z == _ws_z and flags == _ws_flags:
+		return _ws_cache
+	_ws_x = car.x
+	_ws_y = car.y
+	_ws_h = car.heading
+	_ws_z = z
+	_ws_flags = flags
 	var ch := cos(car.heading)
 	var sh := sin(car.heading)
 	for i in 4:
 		var ox := phys.WX[i] * ch - phys.WY[i] * sh
 		var oy := phys.WX[i] * sh + phys.WY[i] * ch
-		out.append(_surface_at(car.x + ox, car.y + oy))
-	return out
+		_ws_cache[i] = _surface_at(car.x + ox, car.y + oy)
+	return _ws_cache
 
 ## One physics tick. Pedals 0..1, steer -1..1 (+ right).
 func step(dt: float, thr: float, brk: float, steer_in: float, shift_up := false, shift_down := false, handbrake := 0.0) -> void:
@@ -277,12 +330,12 @@ func step(dt: float, thr: float, brk: float, steer_in: float, shift_up := false,
 			car.shift_t = 0.18
 
 	# slope of what the car stands on
-	var zc := support(car.x, car.y, false)
-	var dz_dx := _slope(support(car.x - 1.5, car.y, false), zc, support(car.x + 1.5, car.y, false))
-	var dz_dy := _slope(support(car.x, car.y - 1.5, false), zc, support(car.x, car.y + 1.5, false))
-	if airborne:
-		dz_dx = 0.0
-		dz_dy = 0.0
+	var dz_dx := 0.0
+	var dz_dy := 0.0
+	if not airborne:
+		var zc := support(car.x, car.y, false)
+		dz_dx = _slope(support(car.x - 1.5, car.y, false), zc, support(car.x + 1.5, car.y, false))
+		dz_dy = _slope(support(car.x, car.y - 1.5, false), zc, support(car.x, car.y + 1.5, false))
 	env.gx = -G * grav_mul * dz_dx / sqrt(1.0 + dz_dx * dz_dx)
 	env.gy = -G * grav_mul * dz_dy / sqrt(1.0 + dz_dy * dz_dy)
 	env.mu = (0.04 if airborne else mu * grip_mul)
@@ -330,9 +383,14 @@ func step(dt: float, thr: float, brk: float, steer_in: float, shift_up := false,
 
 	_vertical(dt, px, py, mass)
 	_collide(mass)
-	road = map.road_at(car.x, car.y, z)
-	if not road.is_empty() and absf(float(road.height) - z) > 1.2:
-		road = {}
+	if _is_real_map:
+		map.road_at_into(car.x, car.y, road, z)
+		if not road.is_empty() and absf(float(road.height) - z) > 1.2:
+			road.clear()
+	else:
+		road = map.road_at(car.x, car.y, z)
+		if not road.is_empty() and absf(float(road.height) - z) > 1.2:
+			road = {}
 	_water(dt)
 	surface = map.surface_of(road) if not road.is_empty() and absf(float(road.height) - z) < 1.2 else Physics.SURF_GRASS
 	if surface == Physics.SURF_GRASS and not in_water and map.kerb_at(car.x, car.y) > 0.0:
@@ -443,9 +501,12 @@ func _kerb_strike(rise: float, spd: float) -> void:
 		air_time = 0.0
 
 func _water(dt: float) -> void:
-	var w := map.water_at(Vector2(car.x, car.y))
 	# a dyke track through the fishponds is road, not water
-	in_water = not is_nan(w) and z <= w + 0.6 and road.is_empty()
+	if road.is_empty():
+		var w := map.water_at(Vector2(car.x, car.y))
+		in_water = not is_nan(w) and z <= w + 0.6
+	else:
+		in_water = false
 	if in_water:
 		water_t += dt
 		if water_t > WATER_RESPAWN:
@@ -518,37 +579,60 @@ func _collide_at(prev: Vector2, mass: float) -> bool:
 	for wall in map.parapets_near(c, HALF_L + 1.0):
 		if absf(z - wall[5]) < 2.5:
 			segs.append(wall)
-	var free := _free_ends(segs)
+	var free := PackedByteArray()
+	var free_built := false
+	const CAR_BOUND_R := 1.86 # > sqrt(HALF_L² + HALF_W²) = 1.844: segments beyond CAR_BOUND_R + r cannot touch the box
 	# buildings: each face near the car, one-sided (its outside), its ends joined to the next face
 	var faces: Array = []
+	var face_lim2 := (HALF_L + 0.3) * (HALF_L + 0.3)
 	# (the walls as drawn: TownMap.building_faces, the measured roof outline's walls or a landmark model's footprint)
 	for bi in map.buildings_near(c, HALF_L + 0.6):
 		var bf := map.building_faces(bi)
 		for k in range(0, bf.size(), 6):
 			var a := Vector2(bf[k], bf[k + 1])
 			var b := Vector2(bf[k + 2], bf[k + 3])
-			if Geometry2D.get_closest_point_to_segment(c, a, b).distance_to(c) > HALF_L + 0.3:
+			if Geometry2D.get_closest_point_to_segment(c, a, b).distance_squared_to(c) > face_lim2:
 				continue
 			faces.append([a, b, Vector2(bf[k + 4], bf[k + 5])])
 	# two passes settle a box wedged into a corner (each contact moves it, so the next is measured afresh). Contacts
 	# with one face (the panels of a fence, a facade's runs, a wall and the building behind it) merge into one, so a
 	# box across a joint is not knocked twice off centre and spun.
-	for _round in 2:
-		var found: Array = []
-		for i in segs.size():
-			var w: PackedFloat32Array = segs[i]
-			var hit := _seg_contact(Vector2(w[0], w[1]), Vector2(w[2], w[3]), w[4], prev, Vector2.ZERO, free[i] & 1 != 0, free[i] & 2 != 0)
-			if not hit.is_empty():
-				found.append(hit)
-		for f: Array in faces:
-			var hit := _seg_contact(f[0], f[1], 0.0, prev, f[2], false, false)
-			if not hit.is_empty():
-				found.append(hit)
-		if found.is_empty():
-			break
-		touched = true
-		for hit: Array in _merge_contacts(found):
-			_resolve(hit, 1.0)
+	if not segs.is_empty() or not faces.is_empty():
+		for _round in 2:
+			var found: Array = []
+			var cx := car.x
+			var cy := car.y
+			for i in segs.size():
+				var w: PackedFloat32Array = segs[i]
+				var ax := w[0]
+				var ay := w[1]
+				var bx := w[2]
+				var by := w[3]
+				var r := w[4]
+				var lim := CAR_BOUND_R + r
+				var abx := bx - ax
+				var aby := by - ay
+				var l2 := abx * abx + aby * aby
+				var tt := 0.0 if l2 < 1e-12 else clampf(((cx - ax) * abx + (cy - ay) * aby) / l2, 0.0, 1.0)
+				var dx := cx - (ax + abx * tt)
+				var dy := cy - (ay + aby * tt)
+				if dx * dx + dy * dy > lim * lim:
+					continue
+				if not free_built:
+					free = _free_ends(segs)
+					free_built = true
+				var hit := _seg_contact(Vector2(ax, ay), Vector2(bx, by), r, prev, Vector2.ZERO, free[i] & 1 != 0, free[i] & 2 != 0)
+				if not hit.is_empty():
+					found.append(hit)
+			for f: Array in faces:
+				var hit := _seg_contact(f[0], f[1], 0.0, prev, f[2], false, false)
+				if not hit.is_empty():
+					found.append(hit)
+			if found.is_empty():
+				break
+			touched = true
+			for hit: Array in _merge_contacts(found):
+				_resolve(hit, 1.0)
 	c = Vector2(car.x, car.y)
 	# trees, lamp posts, signs, parked cars
 	for post in map.posts_near(c, HALF_L + 0.6):

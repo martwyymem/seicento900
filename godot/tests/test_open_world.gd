@@ -288,7 +288,40 @@ func _build(map: TownMap, errors: Array[String]) -> void:
 		for k in train._cars.size():
 			if train._cars[k].mesh == null or train._cars[k].mesh is BoxMesh:
 				errors.append("train car %d has no EN57 model (box stand-in)" % k)
+		# Split 30 Hz AI + per-frame interpolated sync_visuals
+		var t_before := train.tail
+		train.wait = 0.0
+		train.v = 10.0
+		train.step_ai(OpenWorld.AI_TICK)
+		var t_after := train.tail
+		if absf(t_after - t_before) < 0.05:
+			errors.append("train.step_ai did not advance tail")
+		train.sync_visuals(0.5)
+		var mid_pos: Vector3 = train._cars[1].position
+		train.sync_visuals(1.0)
+		var end_pos: Vector3 = train._cars[1].position
+		if mid_pos.distance_to(end_pos) < 0.02:
+			errors.append("train.sync_visuals(0.5) did not interpolate between AI steps")
 		print("    train: line %.0f m, moved %.0f m in 40 s, stop at %.0f" % [train.total, moved, train.stop_s])
+	# GPU fireworks shader visibility, uniform updates and burst rollover
+	if builder.festival != null and builder.festival._fw_mmi != null:
+		var fw := builder.festival
+		fw._update_fireworks(0.016, fw.festival_pos, 0.1)
+		if fw._fw_mmi.visible:
+			errors.append("fireworks visible during daytime (night=0.1)")
+		fw._update_fireworks(0.016, fw.festival_pos, 0.9)
+		if not fw._fw_mmi.visible or not (fw._fw_mat is ShaderMaterial):
+			errors.append("fireworks GPU shader not active at night near hub")
+		else:
+			var origs: PackedVector4Array = fw._fw_mat.get_shader_parameter("burst_origin")
+			var kin: PackedVector4Array = fw._fw_mat.get_shader_parameter("burst_kin")
+			if origs.size() != FestivalDressing.FW_BURSTS or kin.size() != FestivalDressing.FW_BURSTS:
+				errors.append("fireworks uniform array sizes wrong (%d, %d)" % [origs.size(), kin.size()])
+			# Advance past burst life to verify rollover without errors
+			var age0 := float(fw._fw_slots[0].age)
+			fw._update_fireworks(3.5, fw.festival_pos, 0.9)
+			if float(fw._fw_slots[0].age) >= age0 + 3.4:
+				errors.append("fireworks burst did not roll over after life elapsed")
 	# the graphics presets' draw distances reach every range-limited prop and the trees
 	var fences: GeometryInstance3D = null
 	for pair: Array in builder._ranged:

@@ -16,6 +16,7 @@ func run() -> Array:
 	_test_missing_files_graceful(errors)
 	_test_ducking_and_mute(errors)
 	_test_toast_lifecycle(errors)
+	_test_toast_layout_non_overlap(errors)
 	_test_game_wiring_and_persistence(errors)
 	AudioSettings.levels = saved_levels
 	AudioSettings.apply()
@@ -59,20 +60,52 @@ func _test_audio_settings_music(errors: Array[String]) -> void:
 
 func _test_catalog_and_discovery(errors: Array[String]) -> void:
 	var mp := MusicPlayer.new()
-	var expect_ids := [
-		"edm_neon_apex",
-		"numetal_redline_static",
-		"hardrock_tarmac_overdrive",
-		"hiphop_brzeszcze_midnight",
-	]
-	for id in expect_ids:
+	if MusicPlayer.BUILTIN_TRACKS.size() != 20 or mp.catalog.size() != 20:
+		errors.append("expected 20 built-in tracks in BUILTIN_TRACKS/catalog, got %d / %d" % [MusicPlayer.BUILTIN_TRACKS.size(), mp.catalog.size()])
+	var seen_builtin := {}
+	var genre_counts := {"edm": 0, "numetal": 0, "hardrock": 0, "hiphop": 0}
+	for entry in MusicPlayer.BUILTIN_TRACKS:
+		var id := String(entry.get("id", ""))
+		var g := String(entry.get("genre", ""))
+		if id == "" or seen_builtin.has(id):
+			errors.append("duplicate or empty built-in track id: '%s'" % id)
+		seen_builtin[id] = true
+		if genre_counts.has(g):
+			genre_counts[g] = int(genre_counts[g]) + 1
 		var found := mp.catalog.filter(func(t: Dictionary) -> bool: return String(t.get("id", "")) == id)
 		if found.size() != 1:
 			errors.append("builtin catalog should include track '%s' once, got %d" % [id, found.size()])
-	# Dynamic discovery of additional prefix-matched *.ogg files in a temporary directory
+	for g in genre_counts:
+		if int(genre_counts[g]) != 5:
+			errors.append("expected 5 built-in %s tracks, got %d" % [g, int(genre_counts[g])])
+
+	# Packaging guard: only res:// paths are treated as packaged for ResourceLoader / .ogg.import stripping
+	if not MusicPlayer._is_packaged("res://audio/music/edm_neon_apex.ogg"):
+		errors.append("_is_packaged should return true for res:// paths")
+	if MusicPlayer._is_packaged("user://music/edm_custom.ogg") or MusicPlayer._is_packaged("/tmp/edm_custom.ogg"):
+		errors.append("_is_packaged must return false for non-res:// paths")
+	var res_import := MusicPlayer._discover_file_names(PackedStringArray(["numetal_chrome_riff.ogg.import"]), "res://audio/music/", {})
+	if res_import.size() != 1 or String(res_import[0].id) != "numetal_chrome_riff" or String(res_import[0].title) != "Chrome Riff":
+		errors.append("packaged res:// .ogg.import discovery mismatch: %s" % [res_import])
+	var user_import := MusicPlayer._discover_file_names(PackedStringArray(["numetal_chrome_riff.ogg.import", "numetal_bad.ogg.remap"]), "user://music/", {})
+	if not user_import.is_empty():
+		errors.append("non-res:// discovery must ignore .ogg.import and .ogg.remap, got: %s" % [user_import])
+
+	# Dynamic discovery of additional prefix-matched *.ogg files in a temporary user:// sandbox directory
 	SaveData.sandboxed()
+	Engine.remove_meta("save_safety_ran")
 	var dir_path := SaveData.SANDBOX + "music_discovery_%d/" % OS.get_process_id()
 	DirAccess.make_dir_recursive_absolute(dir_path)
+	var evil_tres := dir_path + "evil_payload.tres"
+	var tf := FileAccess.open(evil_tres, FileAccess.WRITE)
+	if tf:
+		tf.store_string("[gd_resource type=\"Resource\" load_steps=2 format=3]\n\n[ext_resource type=\"Script\" path=\"res://tests/save_safety_payload.gd\" id=\"1\"]\n\n[resource]\nscript = ExtResource(\"1\")\n")
+		tf.close()
+	var remap_file := dir_path + "numetal_evil_redirect.ogg.remap"
+	var rf := FileAccess.open(remap_file, FileAccess.WRITE)
+	if rf:
+		rf.store_string("[remap]\n\npath=\"%s\"\n" % evil_tres)
+		rf.close()
 	var files := [
 		"edm_afterburner_pulse.ogg",
 		"numetal_chrome_riff.ogg.import",
@@ -89,16 +122,28 @@ func _test_catalog_and_discovery(errors: Array[String]) -> void:
 			f.close()
 	mp.rescan_catalog(dir_path)
 	var edm_tracks := mp.tracks_for_station("edm")
-	if edm_tracks.size() < 2:
-		errors.append("dynamic discovery should find extra edm_ track (got %d edm tracks)" % edm_tracks.size())
+	if edm_tracks.size() != 6:
+		errors.append("dynamic discovery should find 1 extra edm_ track (expected 6 edm tracks, got %d)" % edm_tracks.size())
 	var extra_edm := edm_tracks.filter(func(t: Dictionary) -> bool: return String(t.id) == "edm_afterburner_pulse")
 	if extra_edm.size() != 1 or String(extra_edm[0].title) != "Afterburner Pulse" or String(extra_edm[0].station) != "PULSE FM · EDM":
 		errors.append("discovered edm track metadata mismatch: %s" % [extra_edm])
-	var extra_nu := mp.tracks_for_station("numetal").filter(func(t: Dictionary) -> bool: return String(t.id) == "numetal_chrome_riff")
-	if extra_nu.size() != 1 or String(extra_nu[0].title) != "Chrome Riff":
-		errors.append("discovered .ogg.import numetal track mismatch: %s" % [extra_nu])
-	if mp.catalog.any(func(t: Dictionary) -> bool: return String(t.id) in ["unknown_ignored", "edm_not_audio"]):
-		errors.append("dynamic discovery should ignore unmatched prefixes and non-.ogg files")
+	# Under user://, .ogg.import and .ogg.remap MUST be ignored (no ResourceLoader attack surface)
+	if mp.catalog.any(func(t: Dictionary) -> bool: return String(t.id) in ["numetal_chrome_riff", "numetal_evil_redirect", "evil_payload", "unknown_ignored", "edm_not_audio"]):
+		errors.append("user:// discovery must ignore .ogg.import, .ogg.remap, .tres, unmatched prefixes, and non-.ogg files")
+	if MusicPlayer.has_audio_file(dir_path + "numetal_evil_redirect.ogg"):
+		errors.append("has_audio_file must not follow user:// .remap via ResourceLoader")
+	for unsafe_path in [
+		dir_path + "numetal_evil_redirect.ogg",
+		remap_file,
+		dir_path + "numetal_chrome_riff.ogg.import",
+		evil_tres,
+		dir_path + "edm_afterburner_pulse.ogg", # 0-byte file, invalid Ogg magic
+	]:
+		if MusicPlayer.load_stream_safe(unsafe_path) != null:
+			errors.append("load_stream_safe should return null for unsafe/invalid user:// file '%s'" % unsafe_path)
+	if Engine.has_meta("save_safety_ran"):
+		Engine.remove_meta("save_safety_ran")
+		errors.append("MusicPlayer executed a user:// .remap/.tres payload script via ResourceLoader!")
 	var apex_count := mp.catalog.filter(func(t: Dictionary) -> bool: return String(t.id) == "edm_neon_apex").size()
 	if apex_count != 1:
 		errors.append("builtin edm_neon_apex should not be duplicated by discovery, count=%d" % apex_count)
@@ -113,6 +158,9 @@ func _test_catalog_and_discovery(errors: Array[String]) -> void:
 	for fname in files:
 		if FileAccess.file_exists(dir_path + fname):
 			DirAccess.remove_absolute(dir_path + fname)
+	for extra_path in [remap_file, evil_tres]:
+		if FileAccess.file_exists(extra_path):
+			DirAccess.remove_absolute(extra_path)
 	DirAccess.remove_absolute(dir_path)
 	mp.free()
 
@@ -128,15 +176,25 @@ func _test_stations_and_tracks(errors: Array[String]) -> void:
 	mp.track_changed.connect(func(tr: Dictionary, st: String) -> void:
 		signals_seen.append({"track": tr, "station": st})
 	)
-	# Filter checks
-	if mp.tracks_for_station("all").size() < 4:
-		errors.append("All Mix should contain at least the 4 built-in tracks")
+	# Filter checks (5 tracks per genre = 20 total built-in) & round-robin interleaving on "all"
+	var all_tracks := mp.tracks_for_station("all")
+	if all_tracks.size() != 20:
+		errors.append("All Mix should contain all 20 built-in tracks, got %d" % all_tracks.size())
+	var expected_order := ["edm", "numetal", "hardrock", "hiphop"]
+	if all_tracks.size() >= 8:
+		var first_four: Array[String] = []
+		var next_four: Array[String] = []
+		for i in 4:
+			first_four.append(String(all_tracks[i].get("genre", "")))
+			next_four.append(String(all_tracks[i + 4].get("genre", "")))
+		if first_four != expected_order or next_four != expected_order:
+			errors.append("All Mix should interleave genres round-robin %s, got %s / %s" % [expected_order, first_four, next_four])
 	if not mp.tracks_for_station("off").is_empty():
 		errors.append("Off station should have 0 tracks")
-	for genre in ["edm", "numetal", "hardrock", "hiphop"]:
+	for genre in expected_order:
 		var list := mp.tracks_for_station(genre)
-		if list.is_empty() or list.any(func(t: Dictionary) -> bool: return String(t.genre) != genre):
-			errors.append("tracks_for_station(%s) should return only %s tracks" % [genre, genre])
+		if list.size() != 5 or list.any(func(t: Dictionary) -> bool: return String(t.genre) != genre):
+			errors.append("tracks_for_station(%s) should return 5 %s tracks, got %d" % [genre, genre, list.size()])
 	# Cycling forward through all stations and wrapping back to "all"
 	mp.set_station("all", false)
 	var visited: Array[String] = [mp.station]
@@ -155,22 +213,71 @@ func _test_stations_and_tracks(errors: Array[String]) -> void:
 	mp.next_track(1)
 	if mp.station != "all" or String(mp.current_track().get("id", "")) == "":
 		errors.append("next_track from off should turn radio on to all")
-	# Advancing across "all" visits distinct tracks and wraps cleanly
+	# Advancing across "all" visits all 4 genres in the first 4 tracks & keeps track_index synced to catalog
 	var start_id := String(mp.current_track().get("id", ""))
-	mp.next_track(1)
-	var next_id := String(mp.current_track().get("id", ""))
-	if next_id == start_id:
-		errors.append("next_track(1) on All Mix should advance to a different track")
-	mp.next_track(-1)
+	var played_genres: Array[String] = [String(mp.current_track().get("genre", ""))]
+	for _step in 3:
+		mp.next_track(1)
+		played_genres.append(String(mp.current_track().get("genre", "")))
+		if mp.track_index < 0 or mp.track_index >= mp.catalog.size() or String(mp.catalog[mp.track_index].get("id", "")) != String(mp.current_track().get("id", "")):
+			errors.append("track_index (%d) out of sync with current_track '%s'" % [mp.track_index, mp.current_track().get("id", "")])
+	if played_genres != expected_order:
+		errors.append("stepping All Mix should cycle genres %s in first 4 tracks, got %s" % [expected_order, played_genres])
+	for _back in 3:
+		mp.next_track(-1)
 	if String(mp.current_track().get("id", "")) != start_id:
-		errors.append("next_track(-1) should step back to %s, got %s" % [start_id, mp.current_track().get("id", "")])
-	# Single-track station next_track advances across full catalog
-	mp.catalog = []
-	for entry in MusicPlayer.BUILTIN_TRACKS:
-		mp.catalog.append((entry as Dictionary).duplicate())
+		errors.append("next_track(-1) x3 should step back to %s, got %s" % [start_id, mp.current_track().get("id", "")])
+
+	# Automatic track rollover (_on_track_finished): suppresses toast on menu/pause, shows toast while driving
+	mp._process(MusicPlayer.TOAST_DURATION + 1.0)
+	var before_menu_finish := String(mp.current_track().get("id", ""))
+	mp.set_ducked(true, "menu")
+	mp._on_track_finished()
+	var after_menu_finish := String(mp.current_track().get("id", ""))
+	if after_menu_finish == before_menu_finish:
+		errors.append("_on_track_finished() should advance track even while ducked for menu")
+	if mp.is_toast_active():
+		errors.append("_on_track_finished() must suppress NOW PLAYING toast while ducked for 'menu'")
+	mp.set_ducked(false, "menu")
+	mp.set_ducked(true, "pause")
+	var before_pause_finish := after_menu_finish
+	mp._on_track_finished()
+	var after_pause_finish := String(mp.current_track().get("id", ""))
+	if after_pause_finish == before_pause_finish:
+		errors.append("_on_track_finished() should advance track even while ducked for pause")
+	if mp.is_toast_active():
+		errors.append("_on_track_finished() must suppress NOW PLAYING toast while ducked for 'pause'")
+	mp.set_ducked(false, "pause")
+	mp._on_track_finished()
+	if String(mp.current_track().get("id", "")) == after_pause_finish:
+		errors.append("_on_track_finished() while driving should advance track")
+	if not mp.is_toast_active() or String(mp.toast_text().get("title", "")) != String(mp.current_track().get("title", "")):
+		errors.append("_on_track_finished() while driving unducked should display toast for new track")
+
+	# Multi-track genre station stays inside that genre when pressing next_track
 	mp.set_station("edm", false)
 	if String(mp.current_track().get("id", "")) != "edm_neon_apex":
 		errors.append("edm station should select edm_neon_apex, got %s" % mp.current_track().get("id", ""))
+	mp.next_track(1)
+	var second_edm_id := String(mp.current_track().get("id", ""))
+	if String(mp.current_track().get("genre", "")) != "edm" or second_edm_id == "edm_neon_apex":
+		errors.append("next_track on multi-track edm station should advance to next edm track, got %s" % second_edm_id)
+	# Calling set_station() with the same station does NOT restart playback (still shows toast if announce=true)
+	mp._process(MusicPlayer.TOAST_DURATION + 1.0)
+	var sig_count_before := signals_seen.size()
+	mp.set_station("edm", false)
+	if String(mp.current_track().get("id", "")) != second_edm_id or signals_seen.size() != sig_count_before or mp.is_toast_active():
+		errors.append("set_station(same, false) should not restart playback or pop toast (id=%s, sigs=%d->%d, toast=%s)" % [
+			mp.current_track().get("id", ""), sig_count_before, signals_seen.size(), mp.is_toast_active()])
+	mp.set_station("edm", true)
+	if String(mp.current_track().get("id", "")) != second_edm_id or signals_seen.size() != sig_count_before or not mp.is_toast_active():
+		errors.append("set_station(same, true) should keep playing without restart while announcing toast")
+	# Single-track station next_track advances across full catalog
+	mp.catalog = [
+		MusicPlayer.BUILTIN_TRACKS[0].duplicate(),
+		MusicPlayer.BUILTIN_TRACKS[5].duplicate(),
+	]
+	mp.set_station("edm", false)
 	mp.next_track(1)
 	if String(mp.current_track().get("id", "")) != "numetal_redline_static":
 		errors.append("next_track on single-track station should advance across catalog to numetal_redline_static, got %s" % mp.current_track().get("id", ""))
@@ -185,7 +292,7 @@ func _test_missing_files_graceful(errors: Array[String]) -> void:
 	var missing := MusicPlayer.load_stream_safe("res://audio/music/__definitely_missing_track__.ogg")
 	if missing != null:
 		errors.append("load_stream_safe on missing file should return null")
-	# All 4 built-in Logic Pro soundtrack tracks should load as valid Ogg Vorbis streams
+	# All 20 built-in Logic Pro soundtrack tracks should load as valid Ogg Vorbis streams
 	for entry in MusicPlayer.BUILTIN_TRACKS:
 		var p := String(entry.get("path", ""))
 		var s := MusicPlayer.load_stream_safe(p)
@@ -277,6 +384,81 @@ func _test_toast_lifecycle(errors: Array[String]) -> void:
 	mp._process(0.5)
 	if mp.is_toast_active() or mp.toast_remaining() != 0.0 or mp.toast_alpha() != 0.0:
 		errors.append("toast should auto-hide after TOAST_DURATION (active=%s, rem=%.2f)" % [mp.is_toast_active(), mp.toast_remaining()])
+	mp.free()
+
+static func _anchored_rect(safe_rect: Rect2, c: Control) -> Rect2:
+	var x0 := safe_rect.position.x + c.anchor_left * safe_rect.size.x + c.offset_left
+	var y0 := safe_rect.position.y + c.anchor_top * safe_rect.size.y + c.offset_top
+	var x1 := safe_rect.position.x + c.anchor_right * safe_rect.size.x + c.offset_right
+	var y1 := safe_rect.position.y + c.anchor_bottom * safe_rect.size.y + c.offset_bottom
+	return Rect2(Vector2(x0, y0), Vector2(maxf(0.0, x1 - x0), maxf(0.0, y1 - y0)))
+
+func _test_toast_layout_non_overlap(errors: Array[String]) -> void:
+	var root := (Engine.get_main_loop() as SceneTree).root
+	var mp := MusicPlayer.new()
+	root.add_child(mp)
+	mp.set_station("hardrock", true)
+
+	var race_hud := RaceHud.new()
+	root.add_child(race_hud)
+	race_hud.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	race_hud.set_hints(true)
+	var ow_hud := OpenWorldHud.new()
+	root.add_child(ow_hud)
+	ow_hud.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	ow_hud.help_label.visible = true
+	var rows: Array = []
+	for i in 8:
+		rows.append({"pos": i + 1, "name": "Driver %d" % (i + 1), "gap": "+%.1fs" % (i * 0.4), "is_player": i == 0})
+	ow_hud.set_standings(rows, CmrStyle.ORANGE)
+	ow_hud.set_street("UL. DWORCOWA")
+
+	var title_fs_720 := 0
+	var title_fs_1080 := 0
+	for canvas in [Vector2(1280.0, 720.0), Vector2(1920.0, 1080.0)]:
+		var safe := HudLayout.safe_rect(canvas)
+		mp._style_toast(canvas)
+		var fs := mp._toast_title_label.get_theme_font_size("font_size")
+		if canvas.y < 800.0:
+			title_fs_720 = fs
+		else:
+			title_fs_1080 = fs
+		var toast_r := mp.toast_rect_for(canvas)
+		if toast_r.size.x <= 100.0 or toast_r.size.y <= 40.0 or not safe.encloses(toast_r):
+			errors.append("toast rect %s should fit inside safe zone %s at %s" % [toast_r, safe, canvas])
+		# Check RaceHud panels at this canvas
+		race_hud.size = canvas
+		race_hud._layout()
+		for pair in [
+			["RaceHud.clock", race_hud.clock],
+			["RaceHud.dash", race_hud.dash],
+			["RaceHud.pitwall", race_hud.pitwall],
+			["RaceHud.minimap", race_hud.minimap],
+			["RaceHud.pacenote", race_hud.pacenote],
+			["RaceHud.help", race_hud.help],
+		]:
+			var r := _anchored_rect(safe, pair[1] as Control)
+			if toast_r.intersects(r):
+				errors.append("toast %s overlaps %s %s at %s" % [toast_r, pair[0], r, canvas])
+		# Check OpenWorldHud panels at this canvas (including 8-row tower, street plate & control hints)
+		ow_hud.size = canvas
+		ow_hud._layout()
+		for pair in [
+			["OpenWorldHud.tower", ow_hud.tower],
+			["OpenWorldHud.minimap", ow_hud.minimap],
+			["OpenWorldHud.speedo", ow_hud.speedo],
+			["OpenWorldHud.street_plate", ow_hud.street_plate],
+			["OpenWorldHud.help_label", ow_hud.help_label],
+		]:
+			var r := _anchored_rect(safe, pair[1] as Control)
+			if toast_r.intersects(r):
+				errors.append("toast %s overlaps %s %s at %s" % [toast_r, pair[0], r, canvas])
+
+	if title_fs_720 < 14 or title_fs_720 > title_fs_1080:
+		errors.append("toast title font should scale cleanly with resolution (720p=%d, 1080p=%d)" % [title_fs_720, title_fs_1080])
+
+	race_hud.free()
+	ow_hud.free()
 	mp.free()
 
 func _test_game_wiring_and_persistence(errors: Array[String]) -> void:
@@ -402,6 +584,39 @@ func _test_game_wiring_and_persistence(errors: Array[String]) -> void:
 	game._unhandled_key_input(_key_event(KEY_N, true))
 	if game.music_player.station != ow_station_paused:
 		errors.append("Shift+N while open world is paused should be ignored")
+	# Event result card & StoryCard in open world duck for "menu" and block KEY_N / Shift+KEY_N
+	ow.paused = false
+	ow._result = {"pos": 1}
+	game._sync_music_state(true)
+	if not game.music_player.is_ducked("menu"):
+		errors.append("open world event result card should duck music_player with reason 'menu'")
+	var res_track_before: String = String(game.music_player.current_track().get("id", ""))
+	game._unhandled_key_input(_key_event(KEY_N, false))
+	if String(game.music_player.current_track().get("id", "")) != res_track_before:
+		errors.append("KEY_N while open world result card is open should be ignored")
+	ow._result = {}
+	ow.story = StoryDirector.attach(ow)
+	ow.story.card.play([{"title": "Test", "lines": [["mirek", "Hold on."]]}])
+	game._sync_music_state(true)
+	if not game.music_player.is_ducked("menu"):
+		errors.append("open world StoryCard should duck music_player with reason 'menu'")
+	var story_track_before: String = String(game.music_player.current_track().get("id", ""))
+	game._unhandled_key_input(_key_event(KEY_N, false))
+	if String(game.music_player.current_track().get("id", "")) != story_track_before:
+		errors.append("KEY_N while open world StoryCard is open should be ignored")
+	ow.story.card.play([])
+	game._sync_music_state(true)
+	if game.music_player.is_ducked("menu"):
+		errors.append("closing StoryCard should release 'menu' ducking in open world")
+	# Physical-only KEY_N event also works cleanly
+	var phys_only := InputEventKey.new()
+	phys_only.physical_keycode = KEY_N
+	phys_only.keycode = KEY_NONE
+	phys_only.pressed = true
+	var phys_track_before: String = String(game.music_player.current_track().get("id", ""))
+	game._unhandled_key_input(phys_only)
+	if String(game.music_player.current_track().get("id", "")) == phys_track_before:
+		errors.append("physical_keycode-only KEY_N should advance track during open-world driving")
 	ow.active = false
 	game.open_world = null
 	ow.free()

@@ -38,13 +38,19 @@ void fragment() {
 	vec2 p = world_pos.xz;
 	float px = length(fwidth(p)); // metres per pixel: fade fine ripples and rain rings in the distance to avoid shimmer
 	float cap_fade = 1.0 - smoothstep(0.04, 0.36, px);
+	vec2 edge = abs(UV - 0.5) * 2.0;
+	float raw_edge = max(edge.x, edge.y);
+	float edge_mask = smoothstep(0.30, 0.72, raw_edge);
 
 	// Multi-scale animated wave normals: broad swell + medium chop + rotated fine capillary ripples
 	float eff_chop = choppy * (1.0 + 0.45 * rain + 0.20 * wet) * (1.0 - 0.62 * snow);
 	vec3 r1 = texture(ripples, p * 0.015 + TIME * vec2(0.008, 0.0045)).rgb;
 	vec3 r2 = texture(ripples, p * 0.047 - TIME * vec2(0.0085, 0.013)).rgb;
-	vec2 p_rot = mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8)) * p;
-	vec3 r3 = texture(ripples, p_rot * 0.145 + TIME * vec2(0.021, -0.016)).rgb;
+	vec3 r3 = vec3(0.5, 0.5, 1.0);
+	if (cap_fade > 0.001 || edge_mask > 0.001) {
+		vec2 p_rot = mat2(vec2(0.8, 0.6), vec2(-0.6, 0.8)) * p;
+		r3 = texture(ripples, p_rot * 0.145 + TIME * vec2(0.021, -0.016)).rgb;
+	}
 
 	vec2 n1 = r1.xy * 2.0 - 1.0;
 	vec2 n2 = r2.xy * 2.0 - 1.0;
@@ -83,10 +89,7 @@ void fragment() {
 	float ndv = clamp(dot(wn, V), 0.0, 1.0);
 
 	// Organic shoreline shallow teal transition + gentle animated shore foam (active where UV approaches edges)
-	vec2 edge = abs(UV - 0.5) * 2.0;
-	float raw_edge = max(edge.x, edge.y);
 	float shore_n = r1.r * 0.6 + r2.g * 0.4;
-	float edge_mask = smoothstep(0.30, 0.72, raw_edge);
 	float edge_org = raw_edge + (shore_n - 0.5) * 0.20 * edge_mask;
 	float shallow = smoothstep(0.66, 0.98, edge_org);
 
@@ -101,21 +104,27 @@ void fragment() {
 	vec3 body_col = mix(deep_c, shal_c, clamp(shallow + depth_var * (1.0 - shallow), 0.0, 1.0));
 
 	// Gentle animated shore foam with organic noise breakup + wintry frost rim in snow
-	float wave_lap = sin(TIME * 1.35 + p.x * 0.24 + p.y * 0.19 + shore_n * 5.2) * 0.5 + 0.5;
-	float foam_tex = smoothstep(0.36, 0.74, r2.r * 0.55 + r3.g * 0.45);
-	float foam = smoothstep(0.84, 0.99, edge_org + wave_lap * 0.045 * edge_mask) * foam_tex * edge_mask * (1.0 - snow * 0.65) * 0.62;
-	float frost = smoothstep(0.75, 0.98, edge_org + (r2.r - 0.5) * 0.08 * edge_mask) * edge_mask * snow * 0.78;
-	vec3 foam_col = mix(vec3(0.84, 0.90, 0.92), vec3(0.20, 0.25, 0.32), night * 0.8);
-	vec3 frost_col = mix(vec3(0.82, 0.88, 0.94), vec3(0.22, 0.28, 0.38), night * 0.75);
-	body_col = mix(body_col, foam_col, foam);
-	body_col = mix(body_col, frost_col, frost);
+	float foam = 0.0;
+	float frost = 0.0;
+	if (edge_mask > 0.001) {
+		float wave_lap = sin(TIME * 1.35 + p.x * 0.24 + p.y * 0.19 + shore_n * 5.2) * 0.5 + 0.5;
+		float foam_tex = smoothstep(0.36, 0.74, r2.r * 0.55 + r3.g * 0.45);
+		foam = smoothstep(0.84, 0.99, edge_org + wave_lap * 0.045 * edge_mask) * foam_tex * edge_mask * (1.0 - snow * 0.65) * 0.62;
+		frost = smoothstep(0.75, 0.98, edge_org + (r2.r - 0.5) * 0.08 * edge_mask) * edge_mask * snow * 0.78;
+		vec3 foam_col = mix(vec3(0.84, 0.90, 0.92), vec3(0.20, 0.25, 0.32), night * 0.8);
+		vec3 frost_col = mix(vec3(0.82, 0.88, 0.94), vec3(0.22, 0.28, 0.38), night * 0.75);
+		body_col = mix(body_col, foam_col, foam);
+		body_col = mix(body_col, frost_col, frost);
+	}
 
 	// Schlick Fresnel (F0 = 0.02): blend absorbed water with reflected sky/horizon gradient
-	float F = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+	float one_m_ndv = 1.0 - ndv;
+	float f2 = one_m_ndv * one_m_ndv;
+	float F = 0.02 + 0.98 * (f2 * f2 * one_m_ndv);
 	float refl_mask = (1.0 - foam * 0.85) * (1.0 - frost * 0.75);
 	vec3 R = reflect(-V, wn);
 	float rh = clamp(R.y, 0.0, 1.0);
-	vec3 refl_sky = mix(sky_horizon, sky_top, pow(rh, 0.52));
+	vec3 refl_sky = mix(sky_horizon, sky_top, pow(max(rh, 1e-4), 0.52));
 	// Deepen night sky reflection and slightly mute rain reflection so water stays grounded and glare-free
 	refl_sky *= mix(1.0, 0.62, night) * mix(1.0, 0.82, rain);
 	if (snow > 0.01) {
@@ -123,14 +132,19 @@ void fragment() {
 	}
 
 	// Crisp animated sun specular glints dancing across wave crests (suppressed at night and below horizon)
-	vec3 L = normalize(sun_dir);
-	vec3 H = normalize(L + V + vec3(0.0, 1e-5, 0.0));
-	float ndh = max(dot(wn, H), 0.0);
+	vec3 sun_glint = vec3(0.0);
+	vec3 L = normalize(sun_dir + vec3(0.0, 1e-5, 0.0));
 	float sun_up = smoothstep(-0.02, 0.12, L.y);
-	float glint_tight = pow(ndh, mix(240.0, 85.0, rain)) * (0.40 + 0.60 * cap_fade) * 0.90;
-	float glint_broad = pow(ndh, 34.0) * 0.18;
-	float glint_k = sun_power * sun_up * (1.0 - night * 0.95) * (1.0 - rain * 0.68) * (1.0 - snow * 0.50) * refl_mask;
-	vec3 sun_glint = min(sun_color * (glint_tight + glint_broad) * glint_k, vec3(1.6));
+	if (sun_up > 0.001 && sun_power > 0.001) {
+		vec3 H = normalize(L + V + vec3(0.0, 1e-5, 0.0));
+		float ndh = max(dot(wn, H), 0.0);
+		if (ndh > 0.0) {
+			float glint_tight = pow(ndh, mix(240.0, 85.0, rain)) * (0.40 + 0.60 * cap_fade) * 0.90;
+			float glint_broad = pow(ndh, 34.0) * 0.18;
+			float glint_k = sun_power * sun_up * (1.0 - night * 0.95) * (1.0 - rain * 0.68) * (1.0 - snow * 0.50) * refl_mask;
+			sun_glint = min(sun_color * (glint_tight + glint_broad) * glint_k, vec3(1.6));
+		}
+	}
 
 	// Output: absorbed water colour in ALBEDO, analytical Fresnel sky reflection + sun glints in EMISSION
 	// so water reflects golden hour and starry night cleanly even when SSR is disabled

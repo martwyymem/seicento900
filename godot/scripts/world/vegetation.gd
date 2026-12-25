@@ -36,7 +36,8 @@ const BUSH_STEP := 4.0
 const CORN_FAR_STEP := 5.0 ## m between far-layer maize canopy tufts
 const WHEAT_FAR_STEP := 5.0 ## m between far-layer wheat canopy tufts
 const GRASS_REACH := 1.0 ## m: a grass patch's blades spread this far from its middle (0.8 m, widened up to 1.25x)
-const BUDGET_USEC := 2500 ## planting time per frame
+const BUDGET_USEC := 2500 ## planting time per frame (High/Ultra baseline)
+const BUDGET_BY_QUALITY := [1000, 1600, 2500, 2500] ## planting budget (usec) per graphics preset (0 Low .. 3 Ultra)
 const HANDOVER := 14.0 ## m over which the dense patches give way to the sparse ones (grass.gdshader lod_out/lod_in)
 const HANDOVER_LEAD := 5.0 ## m earlier sparse patches rise before dense patches finish leaving (eliminates handover dip)
 const HANDOVER_TAIL := 4.0 ## m extra dense-patch overlap past q.near so GrassPatchLow reaches full height first
@@ -85,7 +86,7 @@ var land_w := 0
 var land_h := 0
 var meshes := {} ## kind -> prepared Mesh
 var cells := {} ## cell key (+ FAR_KEY for a far cell) -> Node3D
-var queue: Array = [] ## [key, cx, cy, layer, cell size], nearest first
+var queue: Array = [] ## [key, cx, cy, layer, cell size, centre], nearest first
 var queued := {} ## cell key -> true while it has tasks waiting
 var _last_cell := Vector2i(1 << 30, 1 << 30)
 var _last_fwd := Vector2.ZERO
@@ -170,6 +171,14 @@ func setup(m: TownMap) -> bool:
 	_build_edges()
 	set_quality(quality)
 	return land_w > 0 and not meshes.is_empty()
+
+## All grass, crop and bush materials so TownBuilder can push weather uniforms (wet/snow) to them.
+func weather_materials() -> Array[ShaderMaterial]:
+	var mats: Array[ShaderMaterial] = []
+	for m in [grass_mat, grass_near_mat, tuft_mat, wheat_mat, wheat_near_mat, wheat_far_mat, corn_mat, corn_far_mat, bush_mat]:
+		if m != null:
+			mats.append(m)
+	return mats
 
 func _load_land() -> void:
 	var tex := load("res://data/world/%s_land.png" % map.key) as Texture2D
@@ -450,12 +459,12 @@ func _apply_ranges() -> void:
 		if mat:
 			mat.set_shader_parameter("lod_out", band_out)
 	# update live crop MultiMeshes when draw_scale changes without forcing a full replant
-	var c_near_mmi_end := c_near + CELL * 0.75
-	var c_far_mmi_begin := maxf(0.0, c_near - c_fade - FAR_CELL * HALF_DIAG)
-	var c_far_mmi_end := c_far + FAR_CELL * HALF_DIAG
-	var w_near_mmi_end := w_end + CELL * 0.75
-	var w_far_mmi_begin := maxf(0.0, w_end - w_fade - FAR_CELL * HALF_DIAG)
-	var w_far_mmi_end := w_far + FAR_CELL * HALF_DIAG
+	var c_near_mmi_end := c_near + CELL * 0.8
+	var c_far_mmi_begin := maxf(0.0, c_near - c_fade - FAR_CELL * 0.75)
+	var c_far_mmi_end := c_far + FAR_CELL * 0.75
+	var w_near_mmi_end := w_end + CELL * 0.8
+	var w_far_mmi_begin := maxf(0.0, w_end - w_fade - FAR_CELL * 0.75)
+	var w_far_mmi_end := w_far + FAR_CELL * 0.75
 	for k in cells:
 		for ch in (cells[k] as Node3D).get_children():
 			var mmi := ch as MultiMeshInstance3D
@@ -525,7 +534,7 @@ func _process(_delta: float) -> void:
 	if cam != null:
 		var f3 := -cam.global_transform.basis.z
 		update_around(Vector2(cam.global_position.x, cam.global_position.z), Vector2(f3.x, f3.z))
-	run_budget(BUDGET_USEC)
+	run_budget(BUDGET_BY_QUALITY[clampi(quality, 0, 3)])
 
 ## Builds queued layers until `usec` have passed (at least one).
 func run_budget(usec: int) -> void:
@@ -565,14 +574,14 @@ func update_around(p: Vector2, forward := Vector2.ZERO) -> void:
 			for dy in range(-r, r + 1):
 				var cx := c0.x + dx
 				var cy := c0.y + dy
-				var d := Vector2((cx + 0.5) * size, (cy + 0.5) * size).distance_to(p)
+				var centre := Vector2((cx + 0.5) * size, (cy + 0.5) * size)
+				var d := centre.distance_to(p)
 				var key := cell_key(cx, cy) + int(grid[2])
 				if d <= reach and not cells.has(key) and not queued.has(key):
-					want.append([d, key, cx, cy, size, int(grid[3])])
+					want.append([d, key, cx, cy, size, int(grid[3]), centre])
 	var keep := []
 	for t in queue: # drop queued cells that fell out of range, keep the rest
-		var size: float = t[4]
-		var centre := Vector2((int(t[1]) + 0.5) * size, (int(t[2]) + 0.5) * size)
+		var centre: Vector2 = t[5]
 		if centre.distance_to(p) <= (far_keep if int(t[0]) >= FAR_KEY else near_keep):
 			keep.append(t)
 		else:
@@ -580,8 +589,9 @@ func update_around(p: Vector2, forward := Vector2.ZERO) -> void:
 	queue = keep
 	for w in want:
 		queued[w[1]] = true
+		var centre: Vector2 = w[6]
 		for layer in int(w[5]):
-			queue.append([w[1], w[2], w[3], layer, w[4]])
+			queue.append([w[1], w[2], w[3], layer, w[4], centre])
 	_sort_queue(p, fwd, near_r, far_r)
 
 ## Orders queued cell layers nearest-first, biased ahead along `fwd` when non-zero so high-speed driving plants
@@ -590,16 +600,22 @@ func _sort_queue(p: Vector2, fwd: Vector2, near_r: float, far_r: float) -> void:
 	var scored: Array = []
 	scored.resize(queue.size())
 	var use_fwd := fwd != Vector2.ZERO
+	var cell_scores := {} # cell key -> base score (shared by all layers of that cell)
 	for i in queue.size():
 		var t: Array = queue[i]
-		var size: float = t[4]
-		var rel := Vector2((int(t[1]) + 0.5) * size, (int(t[2]) + 0.5) * size) - p
-		var d := rel.length()
-		if int(t[0]) >= FAR_KEY:
-			d = maxf(0.0, d - (far_r - near_r))
-		if use_fwd and rel.length_squared() > 1e-4:
-			var align := rel.normalized().dot(fwd)
-			d = d * (1.0 - FORWARD_BIAS * align) - align * 8.0
+		var key: int = t[0]
+		var d: float
+		if cell_scores.has(key):
+			d = float(cell_scores[key])
+		else:
+			var rel: Vector2 = (t[5] as Vector2) - p
+			d = rel.length()
+			if key >= FAR_KEY:
+				d = maxf(0.0, d - (far_r - near_r))
+			if use_fwd and rel.length_squared() > 1e-4:
+				var align := rel.normalized().dot(fwd)
+				d = d * (1.0 - FORWARD_BIAS * align) - align * 8.0
+			cell_scores[key] = d
 		scored[i] = [d + float(t[3]) * 0.01, t]
 	scored.sort_custom(func(a, b): return float(a[0]) < float(b[0]))
 	for i in scored.size():
@@ -823,13 +839,13 @@ func _commit_patches(cell: Node3D, kind: String, xfs: Array, cols: Array, mat: M
 	var bands := _lod_bands()
 	var band_in := bands[0]
 	var band_out := bands[1]
-	var far := (_wheat_near_end() if mat == wheat_mat else float(q.far)) + CELL * 0.75 # the cell centre's distance; the shader sinks the blades by their own
+	var far := (_wheat_near_end() if mat == wheat_mat else float(q.far)) + CELL * 0.8 # the cell centre's distance; the shader sinks the blades by their own
 	# visibility ranges go by the cell's centre, so both kinds are drawn wherever the cell may reach into the
 	# hand-over band; the shader hands each blade over at its own distance
 	var buf := PackedFloat32Array()
 	if near > 0.0:
-		buf = _commit(cell, kind, xfs, cols, band_out.y + CELL * 0.75, wheat_near_mat if mat == wheat_mat else grass_near_mat)
-	var low_begin := maxf(0.0, band_in.x - CELL * 0.75) if near > 0.0 else 0.0
+		buf = _commit(cell, kind, xfs, cols, band_out.y + CELL * 0.8, wheat_near_mat if mat == wheat_mat else grass_near_mat)
+	var low_begin := maxf(0.0, band_in.x - CELL * 0.8) if near > 0.0 else 0.0
 	_commit(cell, kind + "Low", xfs, cols, far, mat, low_begin, buf)
 
 ## Maize: 2-row patches aligned to CORN_ROW_DIR so rows interlock across cell boundaries (0.78 m row spacing at High/Ultra),
@@ -854,7 +870,7 @@ func _plant_corn(cell: Node3D, x0: float, y0: float) -> void:
 		var t := 0.88 + hash2(p[0], p[1], 8.0) * 0.24
 		var dry := 0.08 + 0.22 * vnoise(p[0], p[1], 36.0, 9.0)
 		cols.append(Color(t * (0.96 + 0.08 * h), t, t * (0.92 + 0.1 * h), dry))
-	_commit(cell, "Corn", xfs, cols, _corn_near() + CELL * 0.75, corn_mat)
+	_commit(cell, "Corn", xfs, cols, _corn_near() + CELL * 0.8, corn_mat)
 
 ## Far-layer maize canopy tufts in FAR_CELL squares: rise smoothly as near Corn sinks, keeping fields a dense 2 m wall out past 200 m.
 func _plant_corn_far(cell: Node3D, x0: float, y0: float) -> void:
@@ -873,8 +889,8 @@ func _plant_corn_far(cell: Node3D, x0: float, y0: float) -> void:
 		cols.append(Color(t, t, t * 0.96, 0.12 + 0.2 * vnoise(p[0], p[1], 40.0, 45.0)))
 	var c_near := _corn_near()
 	var c_fade := minf(CORN_FADE, c_near * 0.4)
-	_commit(cell, "CornFar", xfs, cols, _corn_far() + FAR_CELL * HALF_DIAG, corn_far_mat,
-		maxf(0.0, c_near - c_fade - FAR_CELL * HALF_DIAG))
+	_commit(cell, "CornFar", xfs, cols, _corn_far() + FAR_CELL * 0.75, corn_far_mat,
+		maxf(0.0, c_near - c_fade - FAR_CELL * 0.75))
 
 ## Far-layer wheat canopy tufts in FAR_CELL squares: rise smoothly as WheatPatchLow sinks, keeping ripe fields standing out past 200 m.
 func _plant_wheat_far(cell: Node3D, x0: float, y0: float) -> void:
@@ -893,8 +909,8 @@ func _plant_wheat_far(cell: Node3D, x0: float, y0: float) -> void:
 		cols.append(Color(t, t * (0.97 + 0.05 * h), t * (0.92 + 0.1 * h), 0.2 + 0.3 * vnoise(p[0], p[1], 36.0, 55.0)))
 	var w_end := _wheat_near_end()
 	var w_fade := _patch_fade_span(w_end)
-	_commit(cell, "WheatFar", xfs, cols, _wheat_far() + FAR_CELL * HALF_DIAG, wheat_far_mat,
-		maxf(0.0, w_end - w_fade - FAR_CELL * HALF_DIAG))
+	_commit(cell, "WheatFar", xfs, cols, _wheat_far() + FAR_CELL * 0.75, wheat_far_mat,
+		maxf(0.0, w_end - w_fade - FAR_CELL * 0.75))
 
 ## Meadow grass: thinned and sized by _grass_at (tall clumps along the edges, a thinner, shorter open meadow, mown
 ## lawns, parks and verges); pitches stay bare.
@@ -956,7 +972,7 @@ func _plant_tufts(cell: Node3D, x0: float, y0: float) -> void:
 		xfs.append(_place(p[0], p[1], hash2(p[0], p[1], 36.0) * TAU, Vector3(wide, g.y * (0.9 + 0.2 * hash2(p[0], p[1], 37.0)), wide), -0.02))
 		cols.append(_grass_tint(p[0], p[1], false, blk[4]))
 	var q: Dictionary = GRASS_QUALITY[quality]
-	_commit(cell, "GrassTuft", xfs, cols, float(q.tuft) + FAR_CELL * HALF_DIAG, tuft_mat)
+	_commit(cell, "GrassTuft", xfs, cols, float(q.tuft) + FAR_CELL * 0.75, tuft_mat)
 
 ## Flowers grow in patches of one or two colours.
 func _plant_flowers(cell: Node3D, x0: float, y0: float) -> void:
@@ -981,9 +997,8 @@ func _plant_flowers(cell: Node3D, x0: float, y0: float) -> void:
 	_commit(cell, "Flower", xfs, cols, FLOWER_RANGE)
 	var fl := cell.get_child(cell.get_child_count() - 1) as GeometryInstance3D if cell.get_child_count() > 0 else null
 	if fl and fl.name == "Flower":
-		# the cell's flowers dissolve in over the margin, not all at once when the cell is planted
 		fl.visibility_range_end_margin = FLOWER_MARGIN
-		fl.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+		fl.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_DISABLED
 
 ## Thickets on the scrub (forest floor at about 40% in the land map); bushes in clumps round the houses in their
 ## gardens; along field edges, fences, hedgerows and streams; a few lone ones on the meadows. Planted in the far
@@ -1030,4 +1045,4 @@ func _plant_bushes(cell: Node3D, x0: float, y0: float) -> void:
 		var t := 0.8 + hash2(p[0], p[1], 30.0) * 0.4
 		var hue := hash2(p[0], p[1], 31.0)
 		cols.append(Color(t * lerpf(0.85, 1.15, hue), t, t * lerpf(1.1, 0.8, hue)))
-	_commit(cell, "BushCluster", xfs, cols, float(GRASS_QUALITY[quality].bush) + FAR_CELL * HALF_DIAG, bush_mat)
+	_commit(cell, "BushCluster", xfs, cols, float(GRASS_QUALITY[quality].bush) + FAR_CELL * 0.75, bush_mat)

@@ -54,6 +54,7 @@ func _init(parent: Node3D, quality: int = 2) -> void:
 	rain.process_material = rain_process
 	rain.name = "Rain"
 	rain.draw_pass_1 = rain_mesh
+	rain.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	rain.emitting = false
 	parent.add_child(rain)
 
@@ -84,6 +85,7 @@ func _init(parent: Node3D, quality: int = 2) -> void:
 	rain_splash.process_material = splash_pm
 	rain_splash.name = "RoadSpray"
 	rain_splash.draw_pass_1 = splash_mesh
+	rain_splash.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	rain_splash.emitting = false
 	parent.add_child(rain_splash)
 
@@ -115,6 +117,7 @@ func _init(parent: Node3D, quality: int = 2) -> void:
 	rain_mist.process_material = mist_pm
 	rain_mist.name = "RainMist"
 	rain_mist.draw_pass_1 = mist_mesh
+	rain_mist.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	rain_mist.emitting = false
 	parent.add_child(rain_mist)
 
@@ -146,6 +149,7 @@ func _init(parent: Node3D, quality: int = 2) -> void:
 	snow.process_material = snow_process
 	snow.name = "Snow"
 	snow.draw_pass_1 = snow_mesh
+	snow.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	snow.emitting = false
 	parent.add_child(snow)
 
@@ -181,6 +185,7 @@ func _init(parent: Node3D, quality: int = 2) -> void:
 	hail.process_material = hail_process
 	hail.name = "Hail"
 	hail.draw_pass_1 = hail_mesh
+	hail.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	hail.emitting = false
 	parent.add_child(hail)
 
@@ -188,6 +193,7 @@ func _init(parent: Node3D, quality: int = 2) -> void:
 	hail_ground.name = "HailBouncePlane"
 	hail_ground.size = Vector3(64.0, 0.25, 64.0)
 	hail_ground.position.y = -2.4
+	hail_ground.visible = false
 	parent.add_child(hail_ground)
 
 	fog = FxParticles.attach(parent, "fog_wisp", q, 0.38)
@@ -229,8 +235,11 @@ func update(rain_lvl: float, snow_lvl: float, hail_lvl: float, fog_lvl: float, f
 		snow.emitting = snow_lvl > 0.03
 		snow.amount_ratio = clampf(snow_lvl, 0.0, 1.0)
 	if hail:
-		hail.emitting = hail_lvl > 0.03
+		var hail_on := hail_lvl > 0.03
+		hail.emitting = hail_on
 		hail.amount_ratio = clampf(hail_lvl, 0.0, 1.0)
+		if hail_ground:
+			hail_ground.visible = hail_on
 	if fog:
 		var is_fog := fog_lvl > 0.1 or fog_mode
 		fog.emitting = quality >= 1 and is_fog

@@ -16,6 +16,7 @@ const MUSIC_DIR := "res://audio/music/"
 const STATIONS := ["all", "edm", "numetal", "hardrock", "hiphop", "off"]
 const STATION_NAMES := ["All Mix", "EDM", "Nu-Metal", "Hard Rock", "Hip-Hop", "Off"]
 
+const GENRE_ORDER := ["edm", "numetal", "hardrock", "hiphop"]
 const GENRE_STATIONS := {
 	"edm": "PULSE FM · EDM",
 	"numetal": "STATIC · NU-METAL",
@@ -24,6 +25,7 @@ const GENRE_STATIONS := {
 }
 
 const BUILTIN_TRACKS := [
+	# PULSE FM · EDM (5)
 	{
 		"id": "edm_neon_apex",
 		"genre": "edm",
@@ -33,6 +35,39 @@ const BUILTIN_TRACKS := [
 		"path": "res://audio/music/edm_neon_apex.ogg",
 	},
 	{
+		"id": "edm_nitro_velvet",
+		"genre": "edm",
+		"station": "PULSE FM · EDM",
+		"title": "Nitro Velvet",
+		"bpm": 126,
+		"path": "res://audio/music/edm_nitro_velvet.ogg",
+	},
+	{
+		"id": "edm_autobahn_pulse",
+		"genre": "edm",
+		"station": "PULSE FM · EDM",
+		"title": "Autobahn Pulse",
+		"bpm": 138,
+		"path": "res://audio/music/edm_autobahn_pulse.ogg",
+	},
+	{
+		"id": "edm_solar_drift",
+		"genre": "edm",
+		"station": "PULSE FM · EDM",
+		"title": "Solar Drift",
+		"bpm": 150,
+		"path": "res://audio/music/edm_solar_drift.ogg",
+	},
+	{
+		"id": "edm_hyper_slipstream",
+		"genre": "edm",
+		"station": "PULSE FM · EDM",
+		"title": "Hyper Slipstream",
+		"bpm": 172,
+		"path": "res://audio/music/edm_hyper_slipstream.ogg",
+	},
+	# STATIC · NU-METAL (5)
+	{
 		"id": "numetal_redline_static",
 		"genre": "numetal",
 		"station": "STATIC · NU-METAL",
@@ -40,6 +75,39 @@ const BUILTIN_TRACKS := [
 		"bpm": 102,
 		"path": "res://audio/music/numetal_redline_static.ogg",
 	},
+	{
+		"id": "numetal_iron_pistons",
+		"genre": "numetal",
+		"station": "STATIC · NU-METAL",
+		"title": "Iron Pistons",
+		"bpm": 96,
+		"path": "res://audio/music/numetal_iron_pistons.ogg",
+	},
+	{
+		"id": "numetal_shattered_glass",
+		"genre": "numetal",
+		"station": "STATIC · NU-METAL",
+		"title": "Shattered Glass",
+		"bpm": 114,
+		"path": "res://audio/music/numetal_shattered_glass.ogg",
+	},
+	{
+		"id": "numetal_black_exhaust",
+		"genre": "numetal",
+		"station": "STATIC · NU-METAL",
+		"title": "Black Exhaust",
+		"bpm": 108,
+		"path": "res://audio/music/numetal_black_exhaust.ogg",
+	},
+	{
+		"id": "numetal_zero_traction",
+		"genre": "numetal",
+		"station": "STATIC · NU-METAL",
+		"title": "Zero Traction",
+		"bpm": 124,
+		"path": "res://audio/music/numetal_zero_traction.ogg",
+	},
+	# OCTANE · HARD ROCK (5)
 	{
 		"id": "hardrock_tarmac_overdrive",
 		"genre": "hardrock",
@@ -49,12 +117,77 @@ const BUILTIN_TRACKS := [
 		"path": "res://audio/music/hardrock_tarmac_overdrive.ogg",
 	},
 	{
+		"id": "hardrock_pistons_and_chrome",
+		"genre": "hardrock",
+		"station": "OCTANE · HARD ROCK",
+		"title": "Pistons and Chrome",
+		"bpm": 122,
+		"path": "res://audio/music/hardrock_pistons_and_chrome.ogg",
+	},
+	{
+		"id": "hardrock_midnight_highway",
+		"genre": "hardrock",
+		"station": "OCTANE · HARD ROCK",
+		"title": "Midnight Highway",
+		"bpm": 146,
+		"path": "res://audio/music/hardrock_midnight_highway.ogg",
+	},
+	{
+		"id": "hardrock_red_clay_fury",
+		"genre": "hardrock",
+		"station": "OCTANE · HARD ROCK",
+		"title": "Red Clay Fury",
+		"bpm": 116,
+		"path": "res://audio/music/hardrock_red_clay_fury.ogg",
+	},
+	{
+		"id": "hardrock_full_throttle_anthem",
+		"genre": "hardrock",
+		"station": "OCTANE · HARD ROCK",
+		"title": "Full Throttle Anthem",
+		"bpm": 140,
+		"path": "res://audio/music/hardrock_full_throttle_anthem.ogg",
+	},
+	# MIDNIGHT · HIP-HOP (5)
+	{
 		"id": "hiphop_brzeszcze_midnight",
 		"genre": "hiphop",
 		"station": "MIDNIGHT · HIP-HOP",
 		"title": "Brzeszcze Midnight",
-		"bpm": 94,
+		"bpm": 88,
 		"path": "res://audio/music/hiphop_brzeszcze_midnight.ogg",
+	},
+	{
+		"id": "hiphop_nitro_asphalt",
+		"genre": "hiphop",
+		"station": "MIDNIGHT · HIP-HOP",
+		"title": "Nitro Asphalt",
+		"bpm": 126,
+		"path": "res://audio/music/hiphop_nitro_asphalt.ogg",
+	},
+	{
+		"id": "hiphop_silesia_drill",
+		"genre": "hiphop",
+		"station": "MIDNIGHT · HIP-HOP",
+		"title": "Silesia Drill",
+		"bpm": 140,
+		"path": "res://audio/music/hiphop_silesia_drill.ogg",
+	},
+	{
+		"id": "hiphop_kopalnia_bars",
+		"genre": "hiphop",
+		"station": "MIDNIGHT · HIP-HOP",
+		"title": "Kopalnia Bars",
+		"bpm": 110,
+		"path": "res://audio/music/hiphop_kopalnia_bars.ogg",
+	},
+	{
+		"id": "hiphop_latarnie_drift",
+		"genre": "hiphop",
+		"station": "MIDNIGHT · HIP-HOP",
+		"title": "Latarnie Drift",
+		"bpm": 91,
+		"path": "res://audio/music/hiphop_latarnie_drift.ogg",
 	},
 ]
 
@@ -73,9 +206,10 @@ const TOAST_LAYER := 20
 const TOAST_DURATION := 3.8
 const TOAST_IN_SEC := 0.24
 const TOAST_OUT_SEC := 0.45
-const TOAST_SLIDE_PX := 42.0
+const TOAST_SLIDE_PX := 26.0
 const TOAST_WIDTH := 356.0
 const TOAST_HEIGHT := 76.0
+const TOAST_BOTTOM_MARGIN := 88.0
 const TOAST_HINT_PLAYING := "[N] NEXT · [SHIFT+N] STATION"
 const TOAST_HINT_OFF := "[N] RESUME · [SHIFT+N] STATION"
 
@@ -90,6 +224,7 @@ var _current_track: Dictionary = {}
 var _duck_reasons: Dictionary = {} ## reason -> dB offset (negative)
 var _current_db := BASE_DB
 var _target_db := BASE_DB
+var _applied_db := INF
 
 # Toast HUD state (self-contained CanvasLayer 20)
 var _toast_layer: CanvasLayer
@@ -109,6 +244,8 @@ var _toast_title_text := ""
 var _toast_hint_text := ""
 var _toast_genre := "edm"
 var _viewport_connected := false
+var _toast_pose_alpha := -1.0
+var _toast_pose_slide := INF
 
 func _init() -> void:
 	rescan_catalog()
@@ -119,7 +256,8 @@ func _ready() -> void:
 	player = AudioStreamPlayer.new()
 	player.name = "MusicStreamPlayer"
 	player.bus = "Music"
-	player.volume_db = MUTED_DB if muted else _current_db
+	_applied_db = MUTED_DB if muted else _current_db
+	player.volume_db = _applied_db
 	player.finished.connect(_on_track_finished)
 	add_child(player)
 	_build_toast()
@@ -130,6 +268,7 @@ func _ready() -> void:
 	layout_toast()
 	if auto_start:
 		set_station(station, false)
+	_sync_process()
 
 func _exit_tree() -> void:
 	stop_and_release()
@@ -185,20 +324,38 @@ static func _title_from_stem(stem: String, genre: String) -> String:
 			parts.append(t.substr(0, 1).to_upper() + t.substr(1).to_lower())
 	return " ".join(parts) if not parts.is_empty() else stem
 
-## Discovers additional prefix-matched *.ogg tracks in `dir_path` (handles both raw .ogg and PCK .ogg.import).
+## Only packaged res:// paths may go through ResourceLoader (a user:// .import/.remap/.tres could run scripts).
+static func _is_packaged(path: String) -> bool:
+	return path.begins_with("res://")
+
+## Checks the 4-byte Ogg capture pattern ("OggS") so empty or non-Ogg files fail silently before decoding.
+static func _has_ogg_magic(path: String) -> bool:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return false
+	var hdr := f.get_buffer(4)
+	f.close()
+	return hdr.size() == 4 and hdr[0] == 0x4F and hdr[1] == 0x67 and hdr[2] == 0x67 and hdr[3] == 0x53
+
+## Discovers additional prefix-matched *.ogg tracks in `dir_path` (strips PCK .ogg.import only under res://).
 static func discover_in_dir(dir_path: String, seen_ids: Dictionary = {}) -> Array[Dictionary]:
-	var found: Array[Dictionary] = []
 	if dir_path == "" or not DirAccess.dir_exists_absolute(dir_path):
-		return found
-	var dir := DirAccess.open(dir_path)
+		return []
+	var scan_path := dir_path if _is_packaged(dir_path) else ProjectSettings.globalize_path(dir_path)
+	var dir := DirAccess.open(scan_path)
 	if dir == null:
-		return found
+		return []
+	return _discover_file_names(dir.get_files(), dir_path, seen_ids)
+
+static func _discover_file_names(file_names: PackedStringArray, dir_path: String, seen_ids: Dictionary = {}) -> Array[Dictionary]:
+	var found: Array[Dictionary] = []
+	var packaged := _is_packaged(dir_path)
 	var base_dir := dir_path if dir_path.ends_with("/") else dir_path + "/"
 	var raw_names: Array[String] = []
-	for fname in dir.get_files():
+	for fname in file_names:
 		var f := String(fname)
 		var low := f.to_lower()
-		if low.ends_with(".ogg.import"):
+		if packaged and low.ends_with(".ogg.import"):
 			raw_names.append(f.substr(0, f.length() - 7))
 		elif low.ends_with(".ogg"):
 			raw_names.append(f)
@@ -222,7 +379,7 @@ static func discover_in_dir(dir_path: String, seen_ids: Dictionary = {}) -> Arra
 		})
 	return found
 
-## Rebuilds the catalog from the 4 built-in tracks plus any extra *.ogg files found in MUSIC_DIR (and optional extra_dir).
+## Rebuilds the catalog from the built-in tracks plus any extra *.ogg files found in MUSIC_DIR (and optional extra_dir).
 func rescan_catalog(extra_dir := "") -> void:
 	catalog.clear()
 	var seen := {}
@@ -236,24 +393,30 @@ func rescan_catalog(extra_dir := "") -> void:
 		for entry in discover_in_dir(extra_dir, seen):
 			catalog.append(entry)
 
-## Returns true if the audio asset exists either as an imported resource or as a raw file on disk.
+## Returns true if the audio asset exists as a packaged res:// resource or as a raw file on disk.
 static func has_audio_file(path: String) -> bool:
 	if path == "":
 		return false
-	return ResourceLoader.exists(path) or FileAccess.file_exists(path)
+	if _is_packaged(path):
+		return ResourceLoader.exists(path) or FileAccess.file_exists(path)
+	return FileAccess.file_exists(path)
 
 ## Safely loads an Ogg Vorbis AudioStream without logging engine errors when files are missing.
+## Only packaged res:// paths may enter ResourceLoader; non-res:// files decode strictly as raw Ogg Vorbis.
 static func load_stream_safe(path: String) -> AudioStream:
 	if path == "":
 		return null
 	var stream: AudioStream = null
-	var has_import := FileAccess.file_exists(path + ".import") or OS.has_feature("standalone")
-	if has_import and ResourceLoader.exists(path):
-		var res := ResourceLoader.load(path)
-		if res is AudioStream:
-			stream = res as AudioStream
-	elif FileAccess.file_exists(path) and path.to_lower().ends_with(".ogg"):
-		stream = AudioStreamOggVorbis.load_from_file(path)
+	if _is_packaged(path):
+		var has_import := FileAccess.file_exists(path + ".import") or OS.has_feature("standalone")
+		if has_import and ResourceLoader.exists(path):
+			var res := ResourceLoader.load(path)
+			if res is AudioStream:
+				stream = res as AudioStream
+		elif path.to_lower().ends_with(".ogg") and FileAccess.file_exists(path) and _has_ogg_magic(path):
+			stream = AudioStreamOggVorbis.load_from_file(ProjectSettings.globalize_path(path))
+	elif path.to_lower().ends_with(".ogg") and FileAccess.file_exists(path) and _has_ogg_magic(path):
+		stream = AudioStreamOggVorbis.load_from_file(ProjectSettings.globalize_path(path))
 	if stream is AudioStreamOggVorbis and (stream as AudioStreamOggVorbis).loop:
 		# Keep playlist advancement working even if an imported .ogg had loop enabled.
 		var dup := stream.duplicate() as AudioStreamOggVorbis
@@ -268,8 +431,32 @@ func tracks_for_station(key: String) -> Array[Dictionary]:
 	if k == "off":
 		return out
 	if k == "all":
+		var buckets := {}
+		var max_len := 0
 		for t in catalog:
-			out.append(t.duplicate())
+			var g := String(t.get("genre", ""))
+			if not buckets.has(g):
+				buckets[g] = []
+			var arr: Array = buckets[g]
+			arr.append(t)
+			if arr.size() > max_len:
+				max_len = arr.size()
+		var genres: Array[String] = []
+		for g in GENRE_ORDER:
+			if buckets.has(g):
+				genres.append(g)
+		var extra: Array[String] = []
+		for g in buckets:
+			var gs := String(g)
+			if gs not in genres:
+				extra.append(gs)
+		extra.sort()
+		genres.append_array(extra)
+		for round_i in max_len:
+			for g in genres:
+				var arr: Array = buckets[g]
+				if round_i < arr.size():
+					out.append((arr[round_i] as Dictionary).duplicate())
 		return out
 	for t in catalog:
 		if String(t.get("genre", "")) == k:
@@ -298,15 +485,16 @@ func set_station(station_key: String, announce := true) -> void:
 		_stop_player()
 		track_changed.emit({}, station_display_name(station))
 		return
-	var chosen_idx := 0
-	if same_station and not _current_track.is_empty():
-		var cur_id := String(_current_track.get("id", ""))
-		for i in pool.size():
-			if String(pool[i].get("id", "")) == cur_id:
-				chosen_idx = i
-				break
-	track_index = chosen_idx
-	_select_track(pool[track_index], announce)
+	var cur_id := String(_current_track.get("id", ""))
+	var cur_in_pool := _find_track_index(pool, cur_id)
+	var already_active := is_headless() or (is_instance_valid(player) and (player.playing or (player.stream_paused and player.stream != null)))
+	if same_station and cur_in_pool >= 0 and already_active:
+		track_index = _find_track_index(catalog, cur_id)
+		if announce:
+			_announce_current_track()
+		return
+	var chosen_idx := cur_in_pool if (same_station and cur_in_pool >= 0) else 0
+	_select_track(pool[chosen_idx], announce)
 
 func cycle_station(dir := 1) -> void:
 	var step := -1 if dir < 0 else 1
@@ -315,24 +503,29 @@ func cycle_station(dir := 1) -> void:
 	set_station(STATIONS[next_idx], true)
 
 ## Advances to the next (or previous) track in the current station. If the station has only 1 track
-## or is "all", advances across the full catalog. If the radio is "off", turns it on to "all".
+## or is "all", advances across the station/interleaved catalog. If the radio is "off", turns it on to "all".
 func next_track(dir := 1) -> void:
+	_advance_track(dir, true)
+
+func _advance_track(dir: int, announce: bool) -> void:
 	var step := -1 if dir < 0 else 1
 	if station == "off":
-		set_station("all", true)
+		set_station("all", announce)
 		return
 	if catalog.is_empty():
 		return
 	var pool := tracks_for_station(station)
-	if station != "all" and pool.size() > 1:
+	if pool.size() > 1:
 		var cur_idx := _find_track_index(pool, String(_current_track.get("id", "")))
-		track_index = posmod((0 if cur_idx < 0 else cur_idx) + step, pool.size())
-		_select_track(pool[track_index], true)
+		var next_idx := posmod((0 if cur_idx < 0 else cur_idx) + step, pool.size())
+		_select_track(pool[next_idx], announce)
 		return
-	var cat_idx := _find_track_index(catalog, String(_current_track.get("id", "")))
-	var next_cat := posmod((0 if cat_idx < 0 else cat_idx) + step, catalog.size())
-	track_index = next_cat if station == "all" else 0
-	_select_track(catalog[next_cat].duplicate(), true)
+	var all_pool := tracks_for_station("all")
+	if all_pool.is_empty():
+		return
+	var cur_all := _find_track_index(all_pool, String(_current_track.get("id", "")))
+	var next_all := posmod((0 if cur_all < 0 else cur_all) + step, all_pool.size())
+	_select_track(all_pool[next_all], announce)
 
 static func _find_track_index(list: Array[Dictionary], track_id: String) -> int:
 	if track_id == "":
@@ -344,15 +537,21 @@ static func _find_track_index(list: Array[Dictionary], track_id: String) -> int:
 
 func _select_track(track: Dictionary, announce: bool) -> void:
 	_current_track = track.duplicate()
+	track_index = _find_track_index(catalog, String(_current_track.get("id", "")))
 	_play_current_track()
 	track_changed.emit(_current_track.duplicate(), station_display_name(station))
 	if announce:
-		var st_label := String(_current_track.get("station", station_display_name(station)))
-		if station == "all":
-			st_label = "%s  ·  ALL MIX" % st_label
-		var title := String(_current_track.get("title", "Unknown Track"))
-		var genre := String(_current_track.get("genre", "edm"))
-		_show_toast(st_label, title, TOAST_HINT_PLAYING, genre)
+		_announce_current_track()
+
+func _announce_current_track() -> void:
+	if _current_track.is_empty():
+		return
+	var st_label := String(_current_track.get("station", station_display_name(station)))
+	if station == "all":
+		st_label = "%s  ·  ALL MIX" % st_label
+	var title := String(_current_track.get("title", "Unknown Track"))
+	var genre := String(_current_track.get("genre", "edm"))
+	_show_toast(st_label, title, TOAST_HINT_PLAYING, genre)
 
 func _stop_player() -> void:
 	if not is_instance_valid(player):
@@ -374,7 +573,8 @@ func _play_current_track() -> void:
 		return
 	player.stop()
 	player.stream = stream
-	player.volume_db = MUTED_DB if muted else _current_db
+	_applied_db = MUTED_DB if muted else _current_db
+	player.volume_db = _applied_db
 	player.play()
 	player.stream_paused = muted
 
@@ -386,16 +586,23 @@ func _on_track_finished() -> void:
 		# Single-track genre station loops its track when it finishes naturally.
 		_play_current_track()
 		return
-	next_track(1)
+	var announce := not (_duck_reasons.has("menu") or _duck_reasons.has("pause"))
+	_advance_track(1, announce)
 
 ## Smoothly ducks music volume for a named reason ("menu", "pause", "voice", etc.).
 ## Multiple reasons stack independently and restore cleanly as each reason is released.
 func set_ducked(ducked: bool, reason := "menu") -> void:
+	var val := float(DUCK_DB.get(reason, DEFAULT_DUCK_DB))
 	if ducked:
-		_duck_reasons[reason] = float(DUCK_DB.get(reason, DEFAULT_DUCK_DB))
+		if _duck_reasons.has(reason) and is_equal_approx(float(_duck_reasons[reason]), val):
+			return
+		_duck_reasons[reason] = val
 	else:
+		if not _duck_reasons.has(reason):
+			return
 		_duck_reasons.erase(reason)
 	_target_db = BASE_DB + target_duck_db()
+	_sync_process()
 
 func is_ducked(reason := "") -> bool:
 	if reason != "":
@@ -412,28 +619,52 @@ func snap_ducking() -> void:
 	_target_db = BASE_DB + target_duck_db()
 	_current_db = _target_db
 	if is_instance_valid(player):
-		player.volume_db = MUTED_DB if muted else _current_db
+		var want_db := MUTED_DB if muted else _current_db
+		if want_db != _applied_db:
+			_applied_db = want_db
+			player.volume_db = _applied_db
+	_sync_process()
 
 func set_muted(is_muted: bool) -> void:
 	if muted == is_muted:
 		return
 	muted = is_muted
 	if is_instance_valid(player):
-		player.volume_db = MUTED_DB if muted else _current_db
+		var want_db := MUTED_DB if muted else _current_db
+		if want_db != _applied_db:
+			_applied_db = want_db
+			player.volume_db = _applied_db
 		if player.stream != null:
 			player.stream_paused = muted
+	_sync_process()
+
+func _sync_process() -> void:
+	var need_duck := not is_equal_approx(_current_db, _target_db)
+	var want_db := MUTED_DB if muted else _current_db
+	var need_apply := is_instance_valid(player) and want_db != _applied_db
+	set_process(need_duck or need_apply or _toast_active)
 
 func _process(delta: float) -> void:
 	var dt := maxf(delta, 0.0)
-	_target_db = BASE_DB + target_duck_db()
 	if not is_equal_approx(_current_db, _target_db):
 		var blend := 1.0 - exp(-DUCK_LERP_SPEED * dt)
 		_current_db = lerpf(_current_db, _target_db, blend)
 		if absf(_current_db - _target_db) < 0.05:
 			_current_db = _target_db
-	if is_instance_valid(player):
-		player.volume_db = MUTED_DB if muted else _current_db
-	_update_toast(dt)
+		if is_instance_valid(player):
+			var want_db := MUTED_DB if muted else _current_db
+			if want_db != _applied_db:
+				player.volume_db = want_db
+				_applied_db = want_db
+	elif is_instance_valid(player):
+		var want_db := MUTED_DB if muted else _current_db
+		if want_db != _applied_db:
+			player.volume_db = want_db
+			_applied_db = want_db
+	if _toast_active:
+		_update_toast(dt)
+	if not _toast_active and is_equal_approx(_current_db, _target_db):
+		set_process(false)
 
 # ---------------- Self-contained "NOW PLAYING" HUD Toast ----------------
 
@@ -484,10 +715,10 @@ func _build_toast() -> void:
 	_toast_panel = PanelContainer.new()
 	_toast_panel.name = "MusicToastPanel"
 	_toast_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_toast_panel.anchor_left = 1.0
-	_toast_panel.anchor_right = 1.0
-	_toast_panel.anchor_top = 0.0
-	_toast_panel.anchor_bottom = 0.0
+	_toast_panel.anchor_left = 0.5
+	_toast_panel.anchor_right = 0.5
+	_toast_panel.anchor_top = 1.0
+	_toast_panel.anchor_bottom = 1.0
 	_toast_safe.add_child(_toast_panel)
 
 	var vbox := VBoxContainer.new()
@@ -525,26 +756,38 @@ func _build_toast() -> void:
 
 	_style_toast()
 
-func _style_toast() -> void:
+func _toast_canvas() -> Vector2:
+	var vp := get_viewport()
+	var canvas := vp.get_visible_rect().size if vp != null else Vector2(1600.0, 900.0)
+	if canvas.x <= 1.0 or canvas.y <= 1.0:
+		canvas = Vector2(1600.0, 900.0)
+	return canvas
+
+func _style_toast(canvas_override := Vector2.ZERO) -> void:
 	if not is_instance_valid(_toast_panel):
 		return
+	var canvas := canvas_override if (canvas_override.x > 1.0 and canvas_override.y > 1.0) else _toast_canvas()
+	var safe := HudLayout.safe_rect(canvas)
+	var sc := HudLayout.hud_scale(safe.size)
 	var accent := _genre_accent(_toast_genre)
-	_toast_panel.add_theme_stylebox_override("panel", HudLayout.neon_box(accent, 0.90, 6, -0.09, 12, 18.0, 10.0))
+	var pad_h := roundf(16.0 * sc)
+	var pad_v := roundf(8.0 * sc)
+	_toast_panel.add_theme_stylebox_override("panel", HudLayout.neon_box(accent, 0.90, 6, -0.09, 12, pad_h, pad_v))
 	if is_instance_valid(_toast_badge_label):
 		_toast_badge_label.add_theme_font_override("font", HudLayout.italic_font(800, -0.12))
-		_toast_badge_label.add_theme_font_size_override("font_size", 11)
+		_toast_badge_label.add_theme_font_size_override("font_size", maxi(9, roundi(10.0 * sc)))
 		_toast_badge_label.add_theme_color_override("font_color", accent.lightened(0.28))
 	if is_instance_valid(_toast_station_label):
 		_toast_station_label.add_theme_font_override("font", HudLayout.italic_font(800, -0.12))
-		_toast_station_label.add_theme_font_size_override("font_size", 12)
+		_toast_station_label.add_theme_font_size_override("font_size", maxi(10, roundi(11.0 * sc)))
 		_toast_station_label.add_theme_color_override("font_color", accent)
 	if is_instance_valid(_toast_title_label):
 		_toast_title_label.add_theme_font_override("font", HudLayout.italic_font(900, -0.14))
-		_toast_title_label.add_theme_font_size_override("font_size", 20)
+		_toast_title_label.add_theme_font_size_override("font_size", maxi(14, roundi(17.0 * sc)))
 		_toast_title_label.add_theme_color_override("font_color", CmrStyle.TEXT)
 	if is_instance_valid(_toast_hint_label):
 		_toast_hint_label.add_theme_font_override("font", CmrStyle.font(600))
-		_toast_hint_label.add_theme_font_size_override("font_size", 11)
+		_toast_hint_label.add_theme_font_size_override("font_size", maxi(9, roundi(10.0 * sc)))
 		_toast_hint_label.add_theme_color_override("font_color", CmrStyle.MUTED)
 
 ## Called automatically by CmrStyle.restyle() when the retro skin changes live.
@@ -561,6 +804,8 @@ func _show_toast(station_tag: String, title_text: String, hint_text: String, gen
 	_toast_timer = TOAST_DURATION
 	_toast_elapsed = 0.0
 	_toast_alpha = 0.0
+	_toast_pose_alpha = -1.0
+	_toast_pose_slide = INF
 	if is_instance_valid(_toast_panel):
 		_toast_badge_label.text = "RADIO" if genre == "off" else "NOW PLAYING"
 		_toast_station_label.text = station_tag
@@ -570,6 +815,7 @@ func _show_toast(station_tag: String, title_text: String, hint_text: String, gen
 		_apply_toast_pose(0.0, TOAST_SLIDE_PX)
 	if is_instance_valid(_toast_layer):
 		_toast_layer.visible = not is_headless()
+	_sync_process()
 
 func _update_toast(dt: float) -> void:
 	if not _toast_active:
@@ -592,35 +838,51 @@ func _update_toast(dt: float) -> void:
 	if not is_headless():
 		_apply_toast_pose(_toast_alpha, slide_px)
 
-## Positions the toast panel inside the active HudLayout safe zone (top-right).
+## Computes the toast panel's Rect2 in canvas coordinates (bottom-center, above bottom key hints & street plate,
+## clear of corner widgets in both RaceHud and OpenWorldHud).
+func toast_rect_for(canvas: Vector2, slide_px := 0.0) -> Rect2:
+	var c := canvas if (canvas.x > 1.0 and canvas.y > 1.0) else Vector2(1600.0, 900.0)
+	var safe := HudLayout.safe_rect(c)
+	var sc := HudLayout.hud_scale(safe.size)
+	var half_w := roundf(TOAST_WIDTH * sc * 0.5)
+	var w := half_w * 2.0
+	var min_h := _toast_panel.get_combined_minimum_size().y if is_instance_valid(_toast_panel) else 0.0
+	var h := maxf(roundf(TOAST_HEIGHT * sc), ceilf(min_h))
+	var bottom_gap := maxf(82.0, roundf(TOAST_BOTTOM_MARGIN * sc))
+	var x := safe.position.x + safe.size.x * 0.5 - half_w
+	var y := safe.position.y + safe.size.y - bottom_gap - h + slide_px * sc
+	return Rect2(x, y, w, h)
+
+## Positions the toast panel inside the active HudLayout safe zone (bottom-center, above key hints).
 func layout_toast() -> void:
 	if not is_instance_valid(_toast_safe) or not is_instance_valid(_toast_panel):
 		return
-	var vp := get_viewport()
-	var canvas := vp.get_visible_rect().size if vp != null else Vector2(1600.0, 900.0)
-	if canvas.x <= 1.0 or canvas.y <= 1.0:
-		canvas = Vector2(1600.0, 900.0)
+	var canvas := _toast_canvas()
 	HudLayout.apply_safe_frame(_toast_safe, canvas)
+	_style_toast(canvas)
 	var slide_px := 0.0
 	if _toast_active:
 		var in_t := clampf(_toast_elapsed / TOAST_IN_SEC, 0.0, 1.0)
 		slide_px = TOAST_SLIDE_PX * (1.0 - (1.0 - pow(1.0 - in_t, 3.0)))
+	_toast_pose_alpha = -1.0
+	_toast_pose_slide = INF
 	_apply_toast_pose(_toast_alpha, slide_px)
 
 func _apply_toast_pose(alpha: float, slide_px: float) -> void:
 	if not is_instance_valid(_toast_panel):
 		return
-	var vp := get_viewport()
-	var canvas := vp.get_visible_rect().size if vp != null else Vector2(1600.0, 900.0)
-	if canvas.x <= 1.0 or canvas.y <= 1.0:
-		canvas = Vector2(1600.0, 900.0)
+	var ca := clampf(alpha, 0.0, 1.0)
+	if is_equal_approx(ca, _toast_pose_alpha) and is_equal_approx(slide_px, _toast_pose_slide):
+		return
+	_toast_pose_alpha = ca
+	_toast_pose_slide = slide_px
+	var canvas := _toast_canvas()
 	var safe := HudLayout.safe_rect(canvas)
-	var inset := HudLayout.hud_inset(safe.size)
-	var sc := HudLayout.hud_scale(safe.size)
-	var w := roundf(TOAST_WIDTH * sc)
-	var h := roundf(TOAST_HEIGHT * sc)
-	_toast_panel.offset_right = -inset.x + slide_px
-	_toast_panel.offset_left = _toast_panel.offset_right - w
-	_toast_panel.offset_top = inset.y
-	_toast_panel.offset_bottom = inset.y + h
-	_toast_panel.modulate.a = clampf(alpha, 0.0, 1.0)
+	var rect := toast_rect_for(canvas, slide_px)
+	var half_w := rect.size.x * 0.5
+	var bottom_offset := rect.end.y - (safe.position.y + safe.size.y)
+	_toast_panel.offset_left = -half_w
+	_toast_panel.offset_right = half_w
+	_toast_panel.offset_bottom = bottom_offset
+	_toast_panel.offset_top = bottom_offset - rect.size.y
+	_toast_panel.modulate.a = ca

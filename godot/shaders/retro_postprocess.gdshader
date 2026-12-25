@@ -54,7 +54,7 @@ vec3 contrast_by(vec3 c, float k) {
 
 // soft highlight roll-off above k: wet glare, sky and bloom keep their shape instead of clipping flat white
 vec3 shoulder(vec3 c) {
-	const float k = 0.8;
+	const float k = 0.88;
 	vec3 e = max(c - vec3(k), vec3(0.0));
 	return min(c, vec3(k)) + e / (vec3(1.0) + e / (1.0 - k));
 }
@@ -62,16 +62,19 @@ vec3 shoulder(vec3 c) {
 void fragment() {
 	vec4 raw = texture(TEXTURE, UV);
 	if (retro_mode == 0) {
-		// the base look: a light S-curve and a split tone (cool blue shadows, warm highlights) over the rendered picture,
-		// then a faint lens vignette (about 14% in the corners, 8% at the sides, none over the middle where the road and
-		// the cars are) that draws the eye in the way CMR 2.0 and FH1 do
+		// The default look is a sun-baked arcade-film grade: vivid paint and scenery, cool shadow colour,
+		// warm light, and a restrained lens vignette. Keep the centre clean so the road and rivals stay clear.
 		vec3 col = clamp(raw.rgb, 0.0, 1.0);
 		float l = dot(col, LUMA);
-		col = contrast_by(col, 0.08);
-		col += vec3(-0.012, -0.002, 0.022) * (1.0 - smoothstep(0.0, 0.4, l));
-		col += vec3(0.018, 0.008, -0.014) * smoothstep(0.55, 1.0, l);
+		col = saturate_by(col, 1.04);
+		col = contrast_by(col, 0.04);
+		float shadows = 1.0 - smoothstep(0.08, 0.52, l);
+		float highlights = smoothstep(0.42, 0.96, l);
+		col *= mix(vec3(1.0), vec3(0.95, 0.99, 1.04), shadows);
+		col += vec3(0.034, 0.014, -0.022) * highlights;
 		vec2 c = (UV - vec2(0.5)) * vec2(1.0, 0.75);
-		COLOR = vec4(clamp(col, 0.0, 1.0) * (1.0 - 0.14 * smoothstep(0.06, 0.39, dot(c, c))), raw.a);
+		float vignette = smoothstep(0.035, 0.39, dot(c, c));
+		COLOR = vec4(clamp(col, 0.0, 1.0) * (1.0 - 0.17 * vignette), raw.a);
 	} else {
 		vec2 texel = TEXTURE_PIXEL_SIZE;
 		if (texel.x <= 0.0 || texel.y <= 0.0) {
@@ -87,7 +90,7 @@ void fragment() {
 		// copies of cars or lines), keeping only what is brighter than the style's threshold.
 		vec3 bloom = vec3(0.0);
 		if (retro_mode != 1 && retro_mode != 5) {
-			float threshold = retro_mode == 2 ? 0.66 : (retro_mode == 4 ? 0.60 : 0.70);
+			float threshold = retro_mode == 2 ? 0.82 : (retro_mode == 4 ? 0.78 : 0.86);
 			float radius = (retro_mode == 2 ? 16.0 : 12.0) * px;
 			float wsum = 0.0;
 			for (int i = 0; i < BLOOM_TAPS; i++) {
@@ -96,7 +99,8 @@ void fragment() {
 				vec2 off = vec2(cos(a), sin(a)) * sqrt(f) * radius;
 				vec3 tap = texture(TEXTURE, UV + (off + vec2(0.5)) * texel).rgb;
 				float w = 1.0 - f * 0.6;
-				bloom += tap * smoothstep(threshold, threshold + 0.3, dot(tap, LUMA)) * w;
+				float bk = smoothstep(threshold, 1.0, dot(tap, LUMA));
+				bloom += tap * (bk * bk) * w;
 				wsum += w;
 			}
 			bloom /= wsum;

@@ -169,6 +169,8 @@ func _results() -> void:
 			check(acts.any(func(a): return String(a[1]) == "retry"), "campaign results lost the retry: %s" % [labels])
 	check(String(GAME.campaign_result_actions(false, false, true)[1][0]) == "RETRY STAGE", "a missed stage is retried with RETRY STAGE")
 	check(GAME.campaign_result_actions(true, false, false).is_empty(), "without the open world the old flow should stand")
+	var fb: Array = GAME.fallback_story_beats({"unlocked": 1, "trophies": [String(Campaign.STAGES[0].trophy)], "seen": ["intro"]}, 0)
+	check(not fb.is_empty() and fb.all(func(k): return not Story.is_radio(String(k))), "non-open-world fallback returns unseen non-radio story beats: %s" % [fb])
 
 func _cutscene(by: String) -> void:
 	var cs := AwayCutscene.new()

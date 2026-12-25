@@ -76,8 +76,16 @@ func _init(town: TownMap, parent: Node3D, b: TownBuilder) -> void:
 			if e[5] and map.road_rank[e[1]] >= 3 and float(e[4]) > 20.0:
 				_edges.append([nid, e])
 
-## Advances every car by dt and handles their contact with the player's car.
+## Advances every car by dt, handles player contact, and syncs visuals.
+## OpenWorld calls step_contact() at physics rate (120 Hz), step_ai() at 30 Hz, and sync_visuals() once per frame;
+## direct callers and tests may keep calling step() for a single combined update.
 func step(dt: float, player: FreeCar) -> void:
+	step_ai(dt, player)
+	step_contact(player)
+	sync_visuals(1.0)
+
+## Advances traffic AI, kinematics, spawning/despawning and train contact (called at 30 Hz from OpenWorld).
+func step_ai(dt: float, player: FreeCar) -> void:
 	_t += dt
 	map.signal_t += dt
 	var pp := Vector2(player.car.x, player.car.y)
@@ -94,10 +102,23 @@ func step(dt: float, player: FreeCar) -> void:
 			cars.remove_at(i)
 		i -= 1
 	for c in cars:
-		_drive(c, dt, player)
+		c.prev_pos = c.pos
+		c.prev_y = c.y
+		c.prev_heading = c.heading
+		_drive(c, dt, player, false)
 		if not map.trains.is_empty():
 			_train_contact(c)
+
+## Player-vs-traffic collision & near-miss check (called at physics rate so fast impacts never tunnel).
+func step_contact(player: FreeCar) -> void:
 	_contact(player)
+
+## Places every traffic car's Node3D and updates its lamps once per rendered frame (interpolating between AI ticks).
+func sync_visuals(alpha := 1.0) -> void:
+	var a := clampf(alpha, 0.0, 1.0)
+	for c in cars:
+		_apply_visual(c, a)
+		_lamps(c)
 
 func clear() -> void:
 	for c in cars:
@@ -147,6 +168,39 @@ static func _poly_len(pts: PackedVector2Array) -> float:
 	for k in pts.size() - 1:
 		l += pts[k].distance_to(pts[k + 1])
 	return l
+
+static func _poly_cum(pts: PackedVector2Array) -> PackedFloat32Array:
+	var n := pts.size()
+	var cum := PackedFloat32Array()
+	cum.resize(n)
+	if n == 0:
+		return cum
+	cum[0] = 0.0
+	for k in range(1, n):
+		cum[k] = cum[k - 1] + pts[k - 1].distance_to(pts[k])
+	return cum
+
+## [position, direction, point index, fraction] at arc length s along a polyline with precomputed cumulative lengths.
+static func _point_on_cum(pts: PackedVector2Array, cum: PackedFloat32Array, s: float) -> Array:
+	var n := pts.size()
+	if n < 2:
+		return [pts[0] if n == 1 else Vector2.ZERO, Vector2.RIGHT, 0, 0.0]
+	var total := cum[n - 1]
+	if s <= 0.0:
+		return [pts[0], (pts[1] - pts[0]).normalized(), 0, 0.0]
+	if s >= total:
+		return [pts[n - 1], (pts[n - 1] - pts[n - 2]).normalized(), n - 2, 1.0]
+	var lo := 0
+	var hi := n - 1
+	while hi - lo > 1:
+		var mid := (lo + hi) >> 1
+		if cum[mid] <= s:
+			lo = mid
+		else:
+			hi = mid
+	var l := cum[hi] - cum[lo]
+	var t := clampf((s - cum[lo]) / maxf(l, 1e-4), 0.0, 1.0)
+	return [pts[lo].lerp(pts[hi], t), (pts[hi] - pts[lo]).normalized(), lo, t]
 
 ## [position, direction, point index, fraction] at arc length s along a polyline.
 static func _point_on(pts: PackedVector2Array, s: float) -> Array:
@@ -241,10 +295,11 @@ func _spawn(from_node: String, e: Array, pts: PackedVector2Array, s: float) -> v
 	var node := _car_node(kind, _paint_for(kind))
 	root.add_child(node)
 	var drv := _driver(kind)
-	var c := {"node": node, "from": from_node, "edge": e, "pts": pts, "len": _poly_len(pts), "s": s, "i0": int(e[2]),
-		"istep": 1 if int(e[3]) >= int(e[2]) else -1, "v": 0.0, "want": 0.0, "pos": Vector2.ZERO,
+	var cum := _poly_cum(pts)
+	var c := {"node": node, "from": from_node, "edge": e, "pts": pts, "cum": cum, "len": cum[cum.size() - 1] if cum.size() > 0 else 0.0,
+		"s": s, "i0": int(e[2]), "istep": 1 if int(e[3]) >= int(e[2]) else -1, "v": 0.0, "want": 0.0, "pos": Vector2.ZERO,
 		"dir": Vector2.RIGHT, "heading": 0.0, "knock": 0.0, "push": Vector2.ZERO, "spin": 0.0, "near": false,
-		"kind": kind, "y": 0.0, "drv": drv}
+		"kind": kind, "y": 0.0, "drv": drv, "my_len": float(kind_spec(kind).len)}
 	_bind_parts(c)
 	c.want = _want_on(c, int(e[1]))
 	c.v = c.want * 0.8
@@ -254,6 +309,9 @@ func _spawn(from_node: String, e: Array, pts: PackedVector2Array, s: float) -> v
 	# start no faster than the bend or the car ahead allows
 	c.v = minf(float(c.v), _safe_speed(c))
 	_place(c)
+	c.prev_pos = c.pos
+	c.prev_y = c.y
+	c.prev_heading = c.heading
 	cars.append(c)
 
 ## A paint colour for a car of this kind (factory colour chart for real models, VAN_PAINTS / MALUCH_PAINTS for vans/Maluchs).
@@ -269,11 +327,14 @@ func spawn_ahead(player: FreeCar, kind: String, gap := 22.0) -> void:
 	var ri: int = int(player.road.road) if not player.road.is_empty() else 0
 	var node := _car_node(kind, _paint_for(kind))
 	root.add_child(node)
-	var c := {"node": node, "from": "", "edge": ["", ri], "pts": pts, "len": 60.0, "s": 0.0,
+	var c := {"node": node, "from": "", "edge": ["", ri], "pts": pts, "cum": _poly_cum(pts), "len": 60.0, "s": 0.0,
 		"v": 0.0, "want": 0.0, "pos": Vector2.ZERO, "dir": dir, "heading": 0.0, "knock": 0.0, "push": Vector2.ZERO,
-		"spin": 0.0, "near": false, "kind": kind, "y": player.z, "parked": true}
+		"spin": 0.0, "near": false, "kind": kind, "y": player.z, "parked": true, "my_len": float(kind_spec(kind).len)}
 	_bind_parts(c)
 	_place(c)
+	c.prev_pos = c.pos
+	c.prev_y = c.y
+	c.prev_heading = c.heading
 	cars.append(c)
 
 ## Cruising speed on a road for this driver (m/s).
@@ -422,13 +483,21 @@ func _layer_y(c: Dictionary, at: Array, p: Vector2) -> float:
 func _lane_at(c: Dictionary, d: float) -> Array:
 	var s: float = float(c.s) + d
 	var pts: PackedVector2Array = c.pts
+	var cum: PackedFloat32Array
 	var ri: int = c.edge[1]
 	var nxt: Array = c.get("next", [])
 	if s > float(c.len) and not nxt.is_empty():
 		pts = c.next_pts
+		if not c.has("next_cum"):
+			c.next_cum = _poly_cum(pts)
+		cum = c.next_cum
 		s -= float(c.len)
 		ri = nxt[1]
-	var at := _point_on(pts, s)
+	else:
+		if not c.has("cum"):
+			c.cum = _poly_cum(pts)
+		cum = c.cum
+	var at := _point_on_cum(pts, cum, s)
 	var dir: Vector2 = at[1]
 	var off := (_lane(ri) if c.has("i0") else 0.0) + float(c.get("dodge_now", 0.0))
 	var drv: Dictionary = c.get("drv", {})
@@ -436,9 +505,8 @@ func _lane_at(c: Dictionary, d: float) -> Array:
 		off += sin(_t * TAU * float(drv.wob_f) + float(drv.wob)) * 0.14
 	return [(at[0] as Vector2) + Vector2(-dir.y, dir.x) * off, dir, at]
 
-## Puts the car where it drives. With dt (while driving) the drawn car steers for a point ahead on its lane and is
-## pulled gently back onto it, so it arcs through bends and junctions; without (spawning, tests) it sits on the lane.
-func _place(c: Dictionary, dt := 0.0) -> void:
+## Updates simulated position/heading/height on the lane (pure math; _apply_visual pushes to Node3D).
+func _sim_place(c: Dictionary, dt := 0.0) -> void:
 	var here := _lane_at(c, 0.0)
 	var target: Vector2 = here[0]
 	var dir: Vector2 = here[1]
@@ -476,12 +544,27 @@ func _place(c: Dictionary, dt := 0.0) -> void:
 	c.heading = h
 	var y := _layer_y(c, at, p)
 	c.y = y
+
+## Pushes the car's (optionally interpolated) pose to its Node3D once per rendered frame.
+func _apply_visual(c: Dictionary, alpha := 1.0) -> void:
+	var p: Vector2 = c.pos
+	var y: float = float(c.y)
+	var h: float = float(c.heading)
+	if alpha < 1.0 and c.has("prev_pos") and not c.has("parked"):
+		p = (c.prev_pos as Vector2).lerp(p, alpha)
+		y = lerpf(float(c.prev_y), y, alpha)
+		h = lerp_angle(float(c.prev_heading), h, alpha)
 	var node: Node3D = c.node
 	node.position = Vector3(p.x, y, p.y)
 	# nose dips under braking and lifts pulling away, the body leans out of the bend
 	var pitch := clampf(float(c.get("acc", 0.0)) * 0.0055, -0.035, 0.018)
 	var roll := clampf(float(c.get("lat", 0.0)) * 0.009, -0.045, 0.045)
 	node.basis = Basis(Vector3.UP, -h - PI / 2.0) * Basis(Vector3.RIGHT, pitch) * Basis(Vector3.BACK, roll)
+
+## Puts the car where it drives (sim + immediate Node3D update, for spawning and direct test callers).
+func _place(c: Dictionary, dt := 0.0) -> void:
+	_sim_place(c, dt)
+	_apply_visual(c, 1.0)
 
 ## Picks the way out of the junction at the end of this edge (any way but back, if there is one), early, so the
 ## driver can slow for it, signal and give way.
@@ -499,6 +582,7 @@ func _choose_next(c: Dictionary) -> void:
 	if options.is_empty():
 		c.next = []
 		c.next_pts = PackedVector2Array()
+		c.next_cum = PackedFloat32Array()
 		c.turn = 0.0
 		return
 	# prefer carrying straight on a bigger road
@@ -517,7 +601,9 @@ func _choose_next(c: Dictionary) -> void:
 			best_pts = pts
 	c.next = best
 	c.next_pts = best_pts
-	c.next_len = _poly_len(best_pts)
+	var ncum := _poly_cum(best_pts)
+	c.next_cum = ncum
+	c.next_len = ncum[ncum.size() - 1] if ncum.size() > 0 else 0.0
 	var nd := (best_pts[mini(1, best_pts.size() - 1)] - best_pts[0]).normalized()
 	c.turn = cur_dir.angle_to(nd) # + right, - left (the lane is on the + side)
 
@@ -525,14 +611,21 @@ func _choose_next(c: Dictionary) -> void:
 func _ensure(c: Dictionary) -> void:
 	if not c.has("drv"):
 		c.drv = _driver(String(c.get("kind", "CarHatch")))
+	if not c.has("my_len"):
+		c.my_len = float(kind_spec(String(c.get("kind", "CarGolf4"))).len)
+	if not c.has("cum"):
+		c.cum = _poly_cum(c.pts)
 	if not c.has("next") and c.has("i0"):
 		_choose_next(c)
 	if not c.has("sense_t"):
 		c.sense_t = 0.0
 
-func _drive(c: Dictionary, dt: float, player: FreeCar) -> void:
+func _drive(c: Dictionary, dt: float, player: FreeCar, sync_vis := true) -> void:
 	if c.has("parked"):
-		_place(c)
+		if sync_vis:
+			_place(c)
+		else:
+			_sim_place(c)
 		return
 	_ensure(c)
 	var v: float = c.v
@@ -545,8 +638,11 @@ func _drive(c: Dictionary, dt: float, player: FreeCar) -> void:
 		c.spin = float(c.spin) * maxf(0.0, 1.0 - dt * 0.8)
 		c.s += c.v * dt
 		_advance(c)
-		_place(c, dt)
-		_lamps(c)
+		if sync_vis:
+			_place(c, dt)
+			_lamps(c)
+		else:
+			_sim_place(c, dt)
 		return
 	c.push = (c.push as Vector2).move_toward(Vector2.ZERO, dt * 0.8)
 	c.spin = move_toward(float(c.spin), 0.0, dt * 0.6)
@@ -578,8 +674,11 @@ func _drive(c: Dictionary, dt: float, player: FreeCar) -> void:
 		c.v = 0.0
 	c.s += c.v * dt
 	_advance(c)
-	_place(c, dt)
-	_lamps(c)
+	if sync_vis:
+		_place(c, dt)
+		_lamps(c)
+	else:
+		_sim_place(c, dt)
 
 ## The highest speed that still lets the car stop for what it saw in its last look (bends, the car ahead, a line).
 func _safe_speed(c: Dictionary) -> float:
@@ -606,11 +705,11 @@ func _accel(c: Dictionary, player: FreeCar) -> float:
 	var lv := 0.0
 	var lead: Variant = c.get("lead")
 	var room := 0.0 # stop well back from something odd in the road, to have room to steer round it
-	var my_len: float = float(kind_spec(String(c.get("kind", "CarGolf4"))).len)
+	var my_len: float = float(c.get("my_len", kind_spec(String(c.get("kind", "CarGolf4"))).len))
 	if lead is Dictionary:
 		var o: Dictionary = lead
 		if not o.has("gone"):
-			var o_len: float = float(kind_spec(String(o.get("kind", "CarGolf4"))).len)
+			var o_len: float = float(o.get("my_len", kind_spec(String(o.get("kind", "CarGolf4"))).len))
 			gap = (o.pos as Vector2).distance_to(c.pos) - (my_len + o_len) * 0.5
 			lv = float(o.v) * maxf(0.0, Vector2(cos(float(o.heading)), sin(float(o.heading))).dot(c.dir))
 			if o.has("parked") or float(o.knock) > 0.0:
@@ -814,7 +913,9 @@ func _turn_back(c: Dictionary) -> bool:
 	c.from = e[0]
 	c.edge = back
 	c.pts = _edge_points(back)
-	c.len = _poly_len(c.pts)
+	var bcum := _poly_cum(c.pts)
+	c.cum = bcum
+	c.len = bcum[bcum.size() - 1] if bcum.size() > 0 else 0.0
 	c.s = minf(s_new, float(c.len))
 	c.i0 = int(back[2])
 	c.istep = 1 if int(back[3]) >= int(back[2]) else -1
@@ -1067,6 +1168,7 @@ func _advance(c: Dictionary) -> void:
 		c.from = c.edge[0]
 		c.edge = nxt
 		c.pts = c.next_pts
+		c.cum = c.get("next_cum", _poly_cum(c.pts))
 		c.len = c.next_len
 		c.i0 = int(nxt[2])
 		c.istep = 1 if int(nxt[3]) >= int(nxt[2]) else -1
@@ -1116,6 +1218,11 @@ func _contact(player: FreeCar) -> void:
 					c.spin = float(c.spin) + clampf(v * 0.03, 0.0, 0.6) * signf(n_out.cross(dir))
 					c.push = (c.push as Vector2) - n_out * minf(v * 0.15, 2.0)
 					hits.append([q.x, q.y, v])
+				if c.has("base"):
+					c.pos = (c.base as Vector2) + (c.push as Vector2)
+					c.heading = float(c.yaw) + float(c.spin)
+					c.prev_pos = c.pos
+					c.prev_heading = c.heading
 				break
 		if touched:
 			c.near = true # no near-miss credit for a hit

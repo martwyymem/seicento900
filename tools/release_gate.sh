@@ -15,12 +15,12 @@
 #               .godot/imported cache files) — never .godot/editor, export_credentials.cfg, .DS_Store,
 #               wrc*, .gate_home*, or arbitrary ignored leftovers — followed by a strict post-stage guard
 #   2. import:  godot --headless --import (retried once: the first import of a fresh copy can segfault 4.7.2)
-#   3. boot:    godot --headless --quit-after 60, with no SCRIPT ERROR / Parse Error in the log
-#   4. suite:   tests/run_tests.gd
-#   5. qa:      tests/run_qa.gd (suites outside run_tests.gd)
-#   6. parity:  tests/_run_race_test.gd (completed=true errors=0)
+#   3. boot:    godot --headless --quit-after 60, with no SCRIPT ERROR / Parse Error / exit leaks in the log
+#   4. suite:   tests/run_tests.gd (no exit leaks)
+#   5. qa:      tests/run_qa.gd (suites outside run_tests.gd; no exit leaks)
+#   6. parity:  tests/_run_race_test.gd (completed=true errors=0; no exit leaks)
 #   7. export:  the "Windows Desktop" (non-empty + MZ PE magic) and "macOS" presets, release mode,
-#               plus a headless smoke launch of Seicento.app on macOS
+#               plus a headless smoke launch of Seicento.app on macOS (no script errors or exit leaks)
 #
 # The tests run with HOME pointed at a scratch folder, so user:// (saves, caches, dev_sandbox) is the gate's
 # own and never the player's or another worktree's. The exports use the real HOME (export templates).
@@ -55,7 +55,10 @@ if [ $EXPORT -eq 1 ] && [ $ALLOW_MISSING_ASSETS -eq 1 ]; then
 fi
 
 SHA="$(git -C "$REPO" rev-parse --short HEAD)"
-OUT="${OUT:-${TMPDIR:-/tmp}/seicento_gate_$SHA}"
+_GATE_TMP="${TMPDIR:-/tmp}"
+_GATE_TMP="${_GATE_TMP%/}"
+OUT="${OUT:-$_GATE_TMP/seicento_gate_$SHA}"
+OUT="${OUT%/}"
 WORK="$OUT/godot"
 LOGS="$OUT/logs"
 GATE_HOME="$OUT/home"
@@ -116,6 +119,22 @@ run() {
 }
 
 fail_now() { RESULTS+=("FAIL $1"); finish 1; }
+
+LEAK_PATTERN='ObjectDB instances leaked|resources still in use at exit|RID allocations of type'
+
+# check_no_leaks NAME [LOG]: fails the step if Godot printed exit-time ObjectDB/Resource/RID leaks
+# (Godot prints these after OS.remove_logger() and still exits 0).
+check_no_leaks() {
+	local name="$1"
+	local log="${2:-$LOGS/$name.log}"
+	if grep -qE "$LEAK_PATTERN" "$log"; then
+		grep -nE "$LEAK_PATTERN" "$log" | head -10 >&2 || true
+		if [ "${#RESULTS[@]}" -gt 0 ]; then
+			unset 'RESULTS[${#RESULTS[@]}-1]'
+		fi
+		fail_now "$name (Godot exit leaks in the log)"
+	fi
+}
 
 # Build sorted list of .godot/imported/<name> entries referenced by staged .import files in $WORK
 # (plus each entry's matching <stem>-<32hex>.md5 sidecar), rejecting wrc*, hidden, or traversal names.
@@ -421,12 +440,19 @@ if grep -qE 'SCRIPT ERROR|Parse Error|Failed to load script' "$LOGS/boot.log"; t
 	unset 'RESULTS[${#RESULTS[@]}-1]'
 	fail_now "boot (script errors in the log)"
 fi
+check_no_leaks boot
 
 # 4-6. tests
 HOME="$GATE_HOME" run suite 2400 "$GODOT" --headless --path . -s tests/run_tests.gd || finish 1
+check_no_leaks suite
 HOME="$GATE_HOME" run qa 900 "$GODOT" --headless --path . -s tests/run_qa.gd || finish 1
+check_no_leaks qa
 HOME="$GATE_HOME" run parity 900 "$GODOT" --headless --path . -s tests/_run_race_test.gd || finish 1
-grep -q 'completed=true errors=0' "$LOGS/parity.log" || fail_now "parity (no 'completed=true errors=0')"
+if ! grep -q 'completed=true errors=0' "$LOGS/parity.log"; then
+	unset 'RESULTS[${#RESULTS[@]}-1]'
+	fail_now "parity (no 'completed=true errors=0')"
+fi
+check_no_leaks parity
 
 # 7. exports + binary smoke verification
 if [ $EXPORT -eq 1 ]; then
@@ -456,6 +482,7 @@ if [ $EXPORT -eq 1 ]; then
 			unset 'RESULTS[${#RESULTS[@]}-1]'
 			fail_now "export-macos-smoke (script errors in the log)"
 		fi
+		check_no_leaks export-macos-smoke
 	fi
 
 	RESULTS+=("     exe $(du -h "$OUT/build/seicento.exe" | cut -f1), app $(du -sh "$OUT/build/Seicento.app" | cut -f1)")

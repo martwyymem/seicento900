@@ -6,7 +6,9 @@ extends RefCounted
 
 const PROP_DETAIL := preload("res://scripts/ui/prop_detail.gd")
 const ROOTS := ["res://assets", "user://assets"] ## folders searched for assets, in order
-const SKY_CACHE := "user://sky_cache.cfg" ## each HDRI's sun position and brightness, so they are scanned once
+const SKY_CACHE := "sky_cache.cfg" ## each HDRI's sun position and brightness, so they are scanned once
+const SKY_KINDS := ["clear", "overcast", "night"]
+const SKY_HALVES := ["", "am", "pm"]
 const SKY_EXTS := ["hdr", "exr", "png", "jpg", "webp"] ## file types accepted as skies (assets/sky/)
 const IMAGE_EXTS := ["png", "jpg", "jpeg", "webp"] ## ... as textures
 const MODEL_EXTS := ["glb", "gltf"] ## ... as models
@@ -71,7 +73,8 @@ static func list_files(sub: String, exts: Array) -> PackedStringArray:
 		if not DirAccess.dir_exists_absolute(dir):
 			continue
 		var packaged := _is_packaged(root)
-		for f in DirAccess.get_files_at(dir):
+		var scan_dir := dir if packaged else ProjectSettings.globalize_path(dir)
+		for f in DirAccess.get_files_at(scan_dir):
 			# exported builds list imported files as name.ext.import / name.ext.remap (res:// only)
 			var name := f.trim_suffix(".import").trim_suffix(".remap") if packaged else f
 			var ext := name.get_extension().to_lower()
@@ -90,7 +93,8 @@ static func list_dirs(sub: String) -> PackedStringArray:
 	for root in ROOTS:
 		var dir: String = root.path_join(sub)
 		if DirAccess.dir_exists_absolute(dir):
-			for d in DirAccess.get_directories_at(dir):
+			var scan_dir := dir if _is_packaged(root) else ProjectSettings.globalize_path(dir)
+			for d in DirAccess.get_directories_at(scan_dir):
 				if not out.has(d):
 					out.append(d)
 	return out
@@ -137,13 +141,36 @@ static func load_texture(path: String, mipmaps := true) -> Texture2D:
 
 # ---------------- skies ----------------
 
+static func _sky_cache_path() -> String:
+	return SaveData.path(SKY_CACHE)
+
+## Validates a cached sky_cache.cfg dictionary before trusting it: missing keys, wrong types or non-finite
+## numbers force a fresh _analyse_sky() rather than letting corrupt cache entries crash skies_of() / lighting.
+static func _valid_sky_info(info: Dictionary) -> bool:
+	var stamp = info.get("stamp", null)
+	if not (stamp is int):
+		return false
+	var kind = info.get("kind", null)
+	if not (kind is String) or not SKY_KINDS.has(kind):
+		return false
+	var half = info.get("half", null)
+	if not (half is String) or not SKY_HALVES.has(half):
+		return false
+	for k in ["el", "az", "mean"]:
+		var v = info.get(k, null)
+		if not (v is float or v is int) or not is_finite(float(v)):
+			return false
+	return float(info["mean"]) >= 0.0
+
 ## Finds each HDRI's sun (brightest pixel) and overall brightness once, then caches the result.
 func _scan_skies() -> void:
+	skies.clear()
 	var files := list_files("sky", SKY_EXTS)
 	if files.is_empty():
 		return
+	var cache_path := _sky_cache_path()
 	var cache := ConfigFile.new()
-	SaveData.load_cfg_into(cache, SKY_CACHE)
+	SaveData.load_cfg_into(cache, cache_path)
 	var dirty := false
 	for path in files:
 		var stamp := FileAccess.get_modified_time(ProjectSettings.globalize_path(path))
@@ -151,17 +178,26 @@ func _scan_skies() -> void:
 			stamp = FileAccess.get_modified_time(path + ".import")
 		var cached = cache.get_value("skies", path, {})
 		var info: Dictionary = cached if cached is Dictionary else {}
-		if info.get("stamp", -1) != stamp:
+		if not _valid_sky_info(info) or int(info["stamp"]) != stamp:
 			info = _analyse_sky(path)
 			if info.is_empty():
 				continue
 			info["stamp"] = stamp
 			cache.set_value("skies", path, info)
 			dirty = true
+		else:
+			info = {
+				"stamp": int(info["stamp"]),
+				"kind": String(info["kind"]),
+				"half": String(info["half"]),
+				"el": float(info["el"]),
+				"az": float(info["az"]),
+				"mean": float(info["mean"]),
+			}
 		info["path"] = path
 		skies.append(info)
 	if dirty:
-		cache.save(SKY_CACHE)
+		cache.save(cache_path)
 
 static func _analyse_sky(path: String) -> Dictionary:
 	var img := load_image(path)

@@ -196,7 +196,9 @@ func _build_braking_boards() -> void:
 		s += 150.0 # past this corner
 	_build_far_boards(boards)
 	for part in boards:
-		_add(part, boards[part])
+		var mm := _add(part, boards[part])
+		if mm:
+			(root.get_child(root.get_child_count() - 1) as MultiMeshInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
 ## The 400 and 500 m boards, before each braking zone the fastest car (Track.profile_for of the Hypercar) needs them for
 ## (far_board_dists). A zone is any bend tighter than 1000 m, which a fast car must slow for; the braking distance
@@ -382,11 +384,15 @@ func _build_tyre_walls() -> void:
 		var tyres := _add("TyreWall", xfs)
 		var belts := _add("TyreWallBelt", xfs, cols)
 		if tyres:
-			(root.get_child(root.get_child_count() - 2) as MultiMeshInstance3D).name = "TyreWall_%d" % chunk
+			var tinst := root.get_child(root.get_child_count() - (2 if belts else 1)) as MultiMeshInstance3D
+			tinst.name = "TyreWall_%d" % chunk
+			tinst.visibility_range_end = 750.0
 		if belts:
 			var inst := root.get_child(root.get_child_count() - 1) as MultiMeshInstance3D
 			inst.name = "TyreWallBelt_%d" % chunk
 			inst.material_override = belt_mat
+			inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			inst.visibility_range_end = 750.0
 
 ## Black belts mostly, with some white, red and blue stretches; every cell of a stretch the same.
 func _belt_colour(stretch: int) -> Color:
@@ -606,4 +612,6 @@ func _build_paddock() -> void:
 		var mat := StandardMaterial3D.new()
 		mat.vertex_color_use_as_albedo = true
 		mat.roughness = 0.35
-		(root.get_child(root.get_child_count() - 1) as MultiMeshInstance3D).material_override = mat
+		var linst := root.get_child(root.get_child_count() - 1) as MultiMeshInstance3D
+		linst.material_override = mat
+		linst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF

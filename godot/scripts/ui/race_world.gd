@@ -260,6 +260,10 @@ var _rl_y := PackedFloat64Array() ## smoothed racing-line elevation (world Y bef
 var _rl_corner_v := PackedFloat64Array() ## car-specific cornering speed limit per track sample (PaceNotes.corner_profile)
 var _rl_zones := PackedInt32Array() ## scratch buffer for per-arrow BrakeZone (size ARROW_POOL)
 var _rl_buffer := PackedFloat32Array() ## pre-allocated MultiMesh buffer (ARROW_POOL * 16 floats: 3x4 xf + RGBA)
+var _rl_stations := PackedFloat32Array() ## precomputed 12-float basis+origin per static station (NAN at [i*12] if degenerate)
+var _rl_station_count := 0
+var _rl_spacing := ARROW_SPACING
+const CAMERA_FAR := 4000.0 ## default Camera3D far plane (reset when leaving overview mode)
 
 ## Night headlight beams and the per-frame nearest-car ranking that assigns them (reused, no allocation)
 var beams: Array[SpotLight3D] = []
@@ -292,6 +296,9 @@ static var _pool_texture: GradientTexture2D
 var _lamp_material: StandardMaterial3D
 var _lamp_pick := PackedInt32Array()
 var _lamp_pick_d2 := PackedFloat32Array()
+var _lamp_streaks: MultiMeshInstance3D = null
+var _has_always_lamps := false
+var _lamps_hidden_day := false
 var _lamp_on := 0.0
 var night := 0.0
 
@@ -323,13 +330,14 @@ func apply_graphics(level: int) -> void:
 		vp.use_debanding = true
 		vp.anisotropic_filtering_level = [Viewport.ANISOTROPY_2X, Viewport.ANISOTROPY_4X, Viewport.ANISOTROPY_8X, Viewport.ANISOTROPY_16X][quality]
 		vp.mesh_lod_threshold = [4.0, 2.0, 1.0, 0.5][quality]
-	RenderingServer.directional_shadow_atlas_set_size([2048, 4096, 4096, 8192][quality], true)
+	RenderingServer.directional_shadow_atlas_set_size([1024, 2048, 4096, 4096][quality], true)
 	RenderingServer.directional_soft_shadow_filter_set_quality([
 		RenderingServer.SHADOW_QUALITY_SOFT_VERY_LOW, RenderingServer.SHADOW_QUALITY_SOFT_LOW,
 		RenderingServer.SHADOW_QUALITY_SOFT_MEDIUM, RenderingServer.SHADOW_QUALITY_SOFT_HIGH][quality])
 	if sun:
-		sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS if quality == 0 else DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
+		sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS if quality <= 1 else DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
 		sun.directional_shadow_max_distance = [220.0, 320.0, 420.0, 560.0][quality]
+		sun.directional_shadow_blend_splits = quality >= 2
 		# a real sun is half a degree across: soft, contact-hardening shadows on the top preset
 		sun.light_angular_distance = 0.5 if quality >= 3 else 0.0
 	if surroundings:
@@ -343,7 +351,7 @@ func apply_graphics(level: int) -> void:
 		reflections.visible = bool(GraphicsPresets.preset(quality).get("car_reflections", false))
 	if world_environment:
 		world_environment.ssil_enabled = quality >= 3
-		world_environment.sky.radiance_size = Sky.RADIANCE_SIZE_128 if quality < 2 else Sky.RADIANCE_SIZE_256
+		world_environment.sky.radiance_size = Sky.RADIANCE_SIZE_128 if quality <= 2 else Sky.RADIANCE_SIZE_256
 		world_environment.volumetric_fog_enabled = false
 		_atmos_key = Vector3(-1.0, -1.0, -1.0)
 
@@ -398,10 +406,15 @@ func set_track(value: Track) -> void:
 	_lamp_pool.clear()
 	_lamp_decals.clear()
 	_lamp_material = null
+	_lamp_streaks = null
+	_has_always_lamps = false
+	_lamps_hidden_day = false
 	_lights_lit = -1
 	_skid_instance = null
 	racing_line_node = null
 	_racing_arrows_mm = null
+	_rl_stations = PackedFloat32Array()
+	_rl_station_count = 0
 	_atmos_key = Vector3(-1.0, -1.0, -1.0) # the new materials pick up the current weather
 
 	_build_track()
@@ -524,7 +537,10 @@ func _process(delta: float) -> void:
 		reflections.follow(visuals.get(focus.id))
 	var a := clampf(render_alpha, 0.0, 1.0)
 	var rc := race.rc
-	for car in (race.cars + [rc.sc] if rc else race.cars):
+	var car_count := race.cars.size()
+	var total_cars := car_count + (1 if rc else 0)
+	for ci in total_cars:
+		var car: RaceCar = race.cars[ci] if ci < car_count else rc.sc
 		var visual = visuals.get(car.id)
 		if not visual:
 			continue
@@ -561,7 +577,7 @@ func _process(delta: float) -> void:
 			_focus_car = car
 			_focus_s = s
 		if car.control == "free" and (car.slip > 0.42 or (car.brake_on and car.speed > 8.0) or DriftStyle.amount(absf(DriftStyle.slip_angle(car.vx, car.vy, car.heading)), absf(car.speed)) > 0.15):
-			_add_skid(car.id, p, heading)
+			_add_skid(car.id, p, heading, visual)
 		elif _skid_last.has(car.id):
 			_skid_last.erase(car.id)
 
@@ -649,7 +665,7 @@ func _update_atmosphere(hour: float, wet: float, rain: float, snow: float = 0.0,
 	# rather than grey (the WRC stage sets' ratio); after dark and under cloud the fill is the sky's own
 	var fill: Color = (preset.fill as Color).lerp(FILL_GOLDEN, golden).lerp(FILL_OVERCAST, overcast)
 	world_environment.ambient_light_color = AMBIENT_NIGHT.lerp(fill, day_t)
-	world_environment.ambient_light_sky_contribution = lerpf(lerpf(0.6, 1.0, day_t), 0.5, clear) # after dark part moonlit blue
+	world_environment.ambient_light_sky_contribution = lerpf(lerpf(0.6, 1.0, day_t), 0.84, clear) # after dark part moonlit blue
 	# a strong sun over a dimmer fill by day (crisp shadows); after dark a moonlit blue fill the night exposure lifts
 	world_environment.ambient_light_energy = lerpf(0.5, 0.72, day_t) * (1.0 - overcast * 0.2) * lerpf(1.0, 0.8, golden)
 	sun.light_energy = lerpf(0.14, 2.1, day_t) * (1.0 - overcast * 0.62) * lerpf(1.0, 0.85, golden)
@@ -671,8 +687,9 @@ func _update_atmosphere(hour: float, wet: float, rain: float, snow: float = 0.0,
 	world_environment.glow_hdr_threshold += 0.14 * wet_night
 	world_environment.glow_intensity *= 1.0 - 0.15 * wet_night
 	var is_fog := fog > 0.1 or (race and race.weather.mode == "fog")
-	# volumetric fog shows the headlight beams in the rain and after dark (High and Ultra only), or when in fog
-	var volumetric := is_fog or (quality >= 2 and (rain > 0.08 or night > 0.45 or hail > 0.08 or snow > 0.08))
+	var allow_volumetric := bool(GraphicsPresets.preset(quality).get("volumetric_fog", false))
+	# volumetric fog shows the headlight beams in rain/fog/night (Ultra only; exponential fog handles Low-High)
+	var volumetric := allow_volumetric and (is_fog or rain > 0.08 or night > 0.45 or hail > 0.08 or snow > 0.08)
 	if world_environment.volumetric_fog_enabled != volumetric:
 		world_environment.volumetric_fog_enabled = volumetric
 	if is_fog:
@@ -692,6 +709,14 @@ func _update_atmosphere(hour: float, wet: float, rain: float, snow: float = 0.0,
 		m.set_shader_parameter("night", night)
 	for m in _night_materials:
 		m.set_shader_parameter("night", night)
+	var probe_active := reflections != null and reflections.visible
+	var car_visual_cls: GDScript = CAR_VISUAL
+	if car_visual_cls.has_method("set_coat_weather"):
+		car_visual_cls.call("set_coat_weather", overcast, fog, probe_active)
+	else:
+		for v in visuals.values():
+			if is_instance_valid(v) and v.has_method("set_coat_weather"):
+				v.set_coat_weather(overcast, fog, probe_active)
 	if not _water_materials.is_empty():
 		var water_sun_dir := _sky_dir(deg_to_rad(light_deg), az)
 		var water_sun_col := SUN_DAY.lerp(SUN_GOLDEN, golden * 0.6).lerp(DUSK_GLOW, glow * 0.7)
@@ -703,6 +728,8 @@ func _update_atmosphere(hour: float, wet: float, rain: float, snow: float = 0.0,
 			m.set_shader_parameter("sun_color", water_sun_col)
 			m.set_shader_parameter("sun_power", water_sun_pow)
 	_lamp_on = smoothstep(0.08, 0.55, night)
+	if is_instance_valid(_lamp_streaks):
+		_lamp_streaks.visible = wet > 0.25 and night > 0.35 and snow < 0.99
 	if _lamp_material:
 		_lamp_material.emission_energy_multiplier = 7.0 * _lamp_on
 	for d in _lamp_decals:
@@ -837,6 +864,8 @@ static func _ease(rate: float, delta: float, snap: bool) -> float:
 
 func _update_camera(delta: float) -> void:
 	_hide_own_tower(_tv_index if camera_mode == 3 and not _tv_heli else -1)
+	if not (camera_mode in [0, 1, 2, 6, 7]):
+		GfxFx.blur = 0.0
 	var player := race.player
 	var p := _focus_pos
 	var snap := camera_snap
@@ -849,11 +878,12 @@ func _update_camera(delta: float) -> void:
 	if camera_mode == 5:
 		camera.projection = Camera3D.PROJECTION_ORTHOGONAL
 		camera.size = overview_distance * 1.65
-		camera.far = maxf(camera.far, overview_distance * 4.0)
+		camera.far = maxf(CAMERA_FAR, overview_distance * 4.0)
 		camera.global_position = Vector3(0.0, overview_distance * 1.7, 0.0)
 		camera.look_at(Vector3.ZERO, Vector3.FORWARD)
 		return
 	camera.projection = Camera3D.PROJECTION_PERSPECTIVE
+	camera.far = CAMERA_FAR
 
 	# the camera swings round after the car rather than being bolted to it
 	# and through a drift the chase cameras swing round towards the car's side, rolling with the angle (DriftStyle)
@@ -1328,7 +1358,7 @@ func _build_environment() -> void:
 	# INCREMENTAL only refreshes the ambient and reflection light when the sky's parameters change (every few
 	# seconds of race time), and the visible sky still animates
 	sky.process_mode = Sky.PROCESS_MODE_INCREMENTAL
-	sky.radiance_size = Sky.RADIANCE_SIZE_256
+	sky.radiance_size = Sky.RADIANCE_SIZE_128 if quality <= 2 else Sky.RADIANCE_SIZE_256
 	world_environment.sky = sky
 
 	world_environment.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
@@ -1361,10 +1391,14 @@ func _build_environment() -> void:
 	sun.light_energy = 1.35
 	sun.shadow_enabled = true
 	sun.shadow_blur = 1.2
-	sun.shadow_normal_bias = 1.4
-	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
+	sun.shadow_normal_bias = 0.65
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS if quality <= 1 else DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
 	sun.directional_shadow_max_distance = 420.0
-	sun.directional_shadow_blend_splits = true
+	sun.directional_shadow_split_1 = 0.07
+	sun.directional_shadow_split_2 = 0.20
+	sun.directional_shadow_split_3 = 0.48
+	sun.directional_shadow_pancake_size = 20.0
+	sun.directional_shadow_blend_splits = quality >= 2
 	sun.light_volumetric_fog_energy = 0.35 # the fog is there for the headlight beams, not to glow in daylight
 	add_child(sun)
 
@@ -1410,6 +1444,7 @@ func _build_track() -> void:
 	var far_ground := _surface_material(GROUND_SHADER, "grass" if not _paved_city() else "")
 	far_ground.set_shader_parameter("base_color", Color("#364a38") if not _paved_city() else CITY_GROUND)
 	ground.material_override = far_ground
+	ground.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	track_root.add_child(ground)
 	surroundings = SURROUNDINGS.new()
 	if not surroundings.setup(self):
@@ -1712,6 +1747,7 @@ func _build_terrain(ground: MeshInstance3D) -> void:
 	coarse.name = "TerrainDEM"
 	coarse.mesh = coarse_st.commit()
 	coarse.material_override = terrain_material
+	coarse.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	track_root.add_child(coarse)
 	ground.position.y = (dem_min - 55.0) * ALTITUDE_SCALE
 
@@ -1971,6 +2007,8 @@ func _add_ribbon(width: float, lift: float, material: Material, label: String) -
 	instance.name = label
 	instance.mesh = st.commit()
 	instance.material_override = material
+	if label == "Runoff" or (label == "Asphalt" and not track.cfg.viaduct):
+		instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	track_root.add_child(instance)
 
 ## Painted white lines along both track edges, following the banking.
@@ -2121,6 +2159,7 @@ func _build_kerbs() -> void:
 		km.cull_mode = BaseMaterial3D.CULL_DISABLED
 		km.roughness = 0.7
 		kerb_inst.material_override = km
+		kerb_inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		track_root.add_child(kerb_inst)
 
 ## Red bricks laid in running bond, 12 courses of `count` bricks (23 x 7.5 cm), with grey mortar.
@@ -2313,6 +2352,7 @@ func _build_pit_lane() -> void:
 	if track.cfg.street_stage:
 		pit_mat.set_shader_parameter("street", 0.5)
 	inst.material_override = pit_mat
+	inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	track_root.add_child(inst)
 
 	# a street stage's roadside pit lane is only painted off: no concrete wall down the middle of a real street
@@ -3240,6 +3280,35 @@ func _build_racing_line() -> void:
 	if _rl_buffer.size() != ARROW_POOL * 16:
 		_rl_buffer.resize(ARROW_POOL * 16)
 		_rl_buffer.fill(0.0)
+	_rl_station_count = maxi(1, int(roundf(track.L / ARROW_SPACING)))
+	_rl_spacing = track.L / float(_rl_station_count)
+	_rl_stations = PackedFloat32Array()
+	_rl_stations.resize(_rl_station_count * 12)
+	for i in _rl_station_count:
+		var s := float(i) * _rl_spacing
+		var so := i * 12
+		var pos := _rl_point(s)
+		var p_prev := _rl_point(s - 1.5)
+		var p_next := _rl_point(s + 1.5)
+		var fwd := p_next - p_prev
+		var flen := fwd.length()
+		if flen < 1e-4:
+			_rl_stations[so] = NAN
+			continue
+		fwd /= flen
+		var d := track.sample(_rl_d, s)
+		var sl := track.bank_slope(s, d)
+		var up_raw := Vector3.UP if sl == 0.0 else Vector3(-sl * track.sample(track.NX, s), 1.0, -sl * track.sample(track.NY, s)).normalized()
+		var right := fwd.cross(up_raw)
+		var rlen := right.length()
+		if rlen < 1e-4:
+			_rl_stations[so] = NAN
+			continue
+		right /= rlen
+		var up := right.cross(fwd).normalized()
+		_rl_stations[so] = right.x; _rl_stations[so + 1] = up.x; _rl_stations[so + 2] = -fwd.x; _rl_stations[so + 3] = pos.x
+		_rl_stations[so + 4] = right.y; _rl_stations[so + 5] = up.y; _rl_stations[so + 6] = -fwd.y; _rl_stations[so + 7] = pos.y
+		_rl_stations[so + 8] = right.z; _rl_stations[so + 9] = up.z; _rl_stations[so + 10] = -fwd.z; _rl_stations[so + 11] = pos.z
 
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
@@ -3291,7 +3360,7 @@ func _update_racing_arrows() -> void:
 	if not show_racing_line or not is_instance_valid(racing_line_node) or not racing_line_node.visible:
 		_racing_arrows_mm.visible_instance_count = 0
 		return
-	if track == null or race == null or _rl_d.is_empty():
+	if track == null or race == null or _rl_d.is_empty() or _rl_station_count <= 0:
 		_racing_arrows_mm.visible_instance_count = 0
 		return
 	var p: RaceCar = _focus_car if _focus_car != null else race.player
@@ -3305,9 +3374,9 @@ func _update_racing_arrows() -> void:
 	var reach := minf(ARROW_REACH, track.L * 0.45)
 	# Divide lap length into an integer number of ~ARROW_SPACING steps so chevrons stay planted on the
 	# asphalt with no phase jump across the start/finish line.
-	var spacing := track.L / maxf(1.0, roundf(track.L / ARROW_SPACING))
-	var first_k := ceilf((car_s + ARROW_START) / spacing)
-	var s0 := first_k * spacing
+	var spacing := _rl_spacing
+	var first_k := int(ceilf((car_s + ARROW_START) / spacing))
+	var s0 := float(first_k) * spacing
 	var first_ahead := s0 - car_s
 	var count := clampi(int(floorf((reach - first_ahead) / spacing)) + 1, 0, ARROW_POOL)
 	if count <= 0:
@@ -3321,41 +3390,27 @@ func _update_racing_arrows() -> void:
 	var fade_start := reach * 0.65
 	var used := 0
 	var buf := _rl_buffer
+	var stations := _rl_stations
+	var st_count := _rl_station_count
 	for k in count:
 		var zone := _rl_zones[k]
 		if braking_only and zone == PaceNotes.BrakeZone.GREEN:
 			continue
 		var ahead := first_ahead + float(k) * spacing
-		var s := s0 + float(k) * spacing
-		var pos := _rl_point(s)
-		var p_prev := _rl_point(s - 1.5)
-		var p_next := _rl_point(s + 1.5)
-		var fwd := p_next - p_prev
-		var flen := fwd.length()
-		if flen < 1e-4:
-			continue
-		fwd /= flen
-		var d := track.sample(_rl_d, s)
-		var sl := track.bank_slope(s, d)
-		var up_raw := Vector3.UP if sl == 0.0 else Vector3(-sl * track.sample(track.NX, s), 1.0, -sl * track.sample(track.NY, s)).normalized()
-		var right := fwd.cross(up_raw)
-		var rlen := right.length()
-		if rlen < 1e-4:
-			continue
-		right /= rlen
-		var up := right.cross(fwd).normalized()
-
-		var col := ARROW_RED if zone == PaceNotes.BrakeZone.RED else (ARROW_YELLOW if zone == PaceNotes.BrakeZone.YELLOW else ARROW_GREEN)
 		var near_a := smoothstep(ARROW_START - 1.0, ARROW_START + 5.0, ahead)
 		var far_a := 1.0 - smoothstep(fade_start, reach, ahead)
 		var alpha := clampf(near_a * far_a, 0.0, 1.0)
 		if alpha <= 0.01:
 			continue
-
+		var so := posmod(first_k + k, st_count) * 12
+		var r0 := stations[so]
+		if is_nan(r0):
+			continue
+		var col := ARROW_RED if zone == PaceNotes.BrakeZone.RED else (ARROW_YELLOW if zone == PaceNotes.BrakeZone.YELLOW else ARROW_GREEN)
 		var o := used * 16
-		buf[o] = right.x; buf[o + 1] = up.x; buf[o + 2] = -fwd.x; buf[o + 3] = pos.x
-		buf[o + 4] = right.y; buf[o + 5] = up.y; buf[o + 6] = -fwd.y; buf[o + 7] = pos.y
-		buf[o + 8] = right.z; buf[o + 9] = up.z; buf[o + 10] = -fwd.z; buf[o + 11] = pos.z
+		buf[o] = r0; buf[o + 1] = stations[so + 1]; buf[o + 2] = stations[so + 2]; buf[o + 3] = stations[so + 3]
+		buf[o + 4] = stations[so + 4]; buf[o + 5] = stations[so + 5]; buf[o + 6] = stations[so + 6]; buf[o + 7] = stations[so + 7]
+		buf[o + 8] = stations[so + 8]; buf[o + 9] = stations[so + 9]; buf[o + 10] = stations[so + 10]; buf[o + 11] = stations[so + 11]
 		buf[o + 12] = col.r; buf[o + 13] = col.g; buf[o + 14] = col.b; buf[o + 15] = alpha
 		used += 1
 	if used > 0:
@@ -3469,7 +3524,7 @@ func _add_tree_instances(root: Node3D, mesh: Mesh, local: Transform3D, xfs: Arra
 	if quality < 2:
 		mmi.visibility_range_end = [700.0, 1100.0][quality]
 		mmi.visibility_range_end_margin = 80.0
-		mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+		mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_DISABLED
 	root.add_child(mmi)
 
 ## A spruce: four stacked cones on a short trunk. Vertex alpha 1 marks foliage for the leaf flutter.
@@ -3797,6 +3852,8 @@ func _register_lamp(at: Vector3, color: Color, energy: float, reach: float, alwa
 	_lamp_energy.append(energy)
 	_lamp_range.append(reach)
 	_lamp_always.append(1 if always else 0)
+	if always:
+		_has_always_lamps = true
 	_lamp_aim.append(aim.normalized() if aim.length_squared() > 0.0001 else Vector3.DOWN)
 	_lamp_cone.append(cone)
 	if pool_r > 0.0 and track_root:
@@ -3833,6 +3890,8 @@ func _build_lamp_streaks(root: Node3D) -> void:
 	inst.multimesh = mm
 	inst.material_override = mat
 	inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	inst.visible = false
+	_lamp_streaks = inst
 	root.add_child(inst)
 
 const POOL_GLOW := 0.24 ## emission of a lamp's pool at its middle, after dark
@@ -3872,12 +3931,18 @@ func _pool_decal(at: Vector3, r: float, color: Color) -> Decal:
 func _hide_lamp_lights() -> void:
 	for light in _lamp_pool:
 		light.visible = false
+	_lamps_hidden_day = true
 
 ## Hands the pooled lights to the lamps nearest the camera. A lamp's light fades out as it becomes the
 ## farthest of the pool, so a nearer lamp taking its place is not a pop.
 func _update_lamp_lights() -> void:
 	if _lamp_pool.is_empty() or not camera:
 		return
+	if _lamp_on < 0.01 and not _has_always_lamps:
+		if not _lamps_hidden_day:
+			_hide_lamp_lights()
+		return
+	_lamps_hidden_day = false
 	var count := mini(LAMP_POOL[quality], _lamp_pool.size())
 	var cam := camera.global_position
 	var reach2 := LAMP_REACH * LAMP_REACH
@@ -4010,7 +4075,7 @@ func add_stand(parent: Node3D, label: String, xf: Transform3D, bays: int, tiers:
 		if part.begins_with("StandCrowd") and crowd_range > 0.0 and (part == "StandCrowdFar" or not far_crowd):
 			inst.visibility_range_end = crowd_range
 			inst.visibility_range_end_margin = 60.0
-			inst.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+			inst.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_DISABLED
 		root.add_child(inst)
 	return root
 
@@ -4503,7 +4568,10 @@ func _reset_skids() -> void:
 		var mat := StandardMaterial3D.new()
 		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		mat.albedo_color = SkidTrail.COLOUR # darker rubber, as the open world's
+		mat.albedo_texture = _skid_texture()
 		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mat.cull_mode = BaseMaterial3D.CULL_BACK
+		mat.render_priority = -1
 		quad.material = mat
 		skid_multimesh.mesh = quad
 		skid_multimesh.instance_count = SKID_CAPACITY
@@ -4515,12 +4583,33 @@ func _reset_skids() -> void:
 		_skid_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		skidmarks_root.add_child(_skid_instance)
 
+## Procedural 64x64 feathered tyre-rib albedo texture for circuit skidmarks.
+static func _skid_texture() -> ImageTexture:
+	const SIZE := 64
+	var img := Image.create(SIZE, SIZE, false, Image.FORMAT_RGBA8)
+	for x in SIZE:
+		var u := (float(x) + 0.5) / float(SIZE)
+		var d := absf(u - 0.5) * 2.0
+		var edge := 1.0 - smoothstep(0.68, 1.0, d)
+		var rib := 0.72 + 0.28 * cos((u - 0.5) * TAU * 4.0)
+		var col := Color(1.0, 1.0, 1.0, edge * rib)
+		for y in SIZE:
+			img.set_pixel(x, y, col)
+	img.generate_mipmaps()
+	return ImageTexture.create_from_image(img)
+
 ## Lays rubber behind both rear wheels once the car has moved far enough since its last mark.
-func _add_skid(car_id: int, car_pos: Vector3, heading: float) -> void:
+func _add_skid(car_id: int, car_pos: Vector3, heading: float, visual: Node3D = null) -> void:
 	if skid_multimesh == null:
 		return
-	var back := Vector3(cos(heading), 0.0, sin(heading))
-	var rear := car_pos - back * 1.02 - Vector3.UP * 0.03
+	if visual == null:
+		visual = visuals.get(car_id)
+	var up := visual.basis.y.normalized() if visual != null else Vector3.UP
+	var rear_dir := visual.basis.z.normalized() if visual != null else -Vector3(cos(heading), 0.0, sin(heading))
+	var fit: Dictionary = CarCatalog.visual(String(visual.car_key)) if visual != null else CarCatalog.STOCK_VISUAL
+	var rear_z: float = (fit.get("fx_axle", Vector3(0.0, 0.03, 1.12)) as Vector3).z
+	var half_track: float = float(fit.get("half_track_rear", 0.6315))
+	var rear := car_pos + rear_dir * rear_z + up * 0.015
 	var last = _skid_last.get(car_id)
 	if last == null:
 		_skid_last[car_id] = rear
@@ -4533,11 +4622,15 @@ func _add_skid(car_id: int, car_pos: Vector3, heading: float) -> void:
 	if length > 5.0:
 		return
 	var along := seg / length
-	var right := Vector3(-along.z, 0.0, along.x)
-	var basis := Basis(right, Vector3.UP, along * length)
+	var right := up.cross(along)
+	if right.length_squared() < 1e-6:
+		right = Vector3(along.z, 0.0, -along.x)
+	right = right.normalized()
+	var quad_up := along.cross(right).normalized()
+	var basis := Basis(right, quad_up, along * length)
 	var mid: Vector3 = (rear + last) * 0.5
-	_put_skid(Transform3D(basis, mid - right * 0.66))
-	_put_skid(Transform3D(basis, mid + right * 0.66))
+	_put_skid(Transform3D(basis, mid - right * half_track))
+	_put_skid(Transform3D(basis, mid + right * half_track))
 
 func _put_skid(xf: Transform3D) -> void:
 	skid_multimesh.set_instance_transform(_skid_next, xf)
@@ -4552,6 +4645,7 @@ func position_overview() -> void:
 	overview_target = Vector3(0, overview_distance, 0)
 	if is_instance_valid(camera):
 		camera.projection = Camera3D.PROJECTION_PERSPECTIVE
+		camera.far = maxf(CAMERA_FAR, overview_distance * 2.5)
 		camera.position = overview_target
 		camera.look_at(Vector3.ZERO, Vector3.FORWARD)
 

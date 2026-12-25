@@ -55,6 +55,15 @@ var VKIND := PackedByteArray()
 var HW := PackedFloat64Array()
 enum { VERGE_OPEN, VERGE_RAIL, VERGE_SOLID } ## the far edge of an open verge (soft ground), a guardrail, a drawn obstacle
 
+# zero-alloc scratch outputs for project_into(), pos_into(), limits_into()
+var proj_s := 0.0
+var proj_d := 0.0
+var proj_dist := 0.0
+var pos_x := 0.0
+var pos_y := 0.0
+var lim_lo := 0.0
+var lim_hi := 0.0
+
 static func load_def(track_key: String) -> TrackDef:
 	return load("res://data/tracks/%s.tres" % track_key)
 
@@ -445,6 +454,10 @@ func sample(arr: PackedFloat64Array, s: float) -> float:
 	var i := int(fu) % n
 	return arr[i] + (arr[(i + 1) % n] - arr[i]) * (u - fu)
 
+## Same interpolation as sample(), reusing precomputed (i0, i1, frac) at a single s.
+func sample_at(arr: PackedFloat64Array, i0: int, i1: int, frac: float) -> float:
+	return arr[i0] + (arr[i1] - arr[i0]) * frac
+
 ## World position at centreline distance s and lateral offset d: [x, y].
 func pos(s: float, d: float) -> PackedFloat64Array:
 	var u := wrap_s(s) / step
@@ -455,6 +468,18 @@ func pos(s: float, d: float) -> PackedFloat64Array:
 	var nx := NX[i] + (NX[j] - NX[i]) * f
 	var ny := NY[i] + (NY[j] - NY[i]) * f
 	return PackedFloat64Array([X[i] + (X[j] - X[i]) * f + nx * d, Y[i] + (Y[j] - Y[i]) * f + ny * d])
+
+## Zero-alloc pos(): writes pos_x, pos_y with the exact same arithmetic as pos().
+func pos_into(s: float, d: float) -> void:
+	var u := wrap_s(s) / step
+	var fu := floorf(u)
+	var i := int(fu) % n
+	var j := (i + 1) % n
+	var f := u - fu
+	var nx := NX[i] + (NX[j] - NX[i]) * f
+	var ny := NY[i] + (NY[j] - NY[i]) * f
+	pos_x = X[i] + (X[j] - X[i]) * f + nx * d
+	pos_y = Y[i] + (Y[j] - Y[i]) * f + ny * d
 
 func heading(s: float) -> float:
 	var u := wrap_s(s) / step
@@ -535,6 +560,53 @@ func project(x: float, y: float, hint_s := NAN) -> PackedFloat64Array:
 			best_dist = dist
 	return PackedFloat64Array([best_s, best_d, best_dist])
 
+## Zero-alloc project(): writes proj_s, proj_d, proj_dist with the exact same arithmetic as project().
+func project_into(x: float, y: float, hint_s := NAN) -> void:
+	var bi := 0
+	var bd := INF
+	if is_nan(hint_s):
+		for i in n:
+			var dd := (X[i] - x) * (X[i] - x) + (Y[i] - y) * (Y[i] - y)
+			if dd < bd:
+				bd = dd
+				bi = i
+	else:
+		var c := SimUtil.js_round(wrap_s(hint_s) / step)
+		var i := posmod(c - 40, n)
+		for k in 81:
+			var dx := X[i] - x
+			var dy := Y[i] - y
+			var dd := dx * dx + dy * dy
+			if dd < bd:
+				bd = dd
+				bi = i
+			i += 1
+			if i == n:
+				i = 0
+	var best_s := bi * step
+	var best_d := 0.0
+	var best_dist := INF
+	for q in 2:
+		var i := (bi - 1 + n) % n if q == 0 else bi
+		var j: int = (i + 1) % n
+		var sx := X[j] - X[i]
+		var sy := Y[j] - Y[i]
+		var l2 := sx * sx + sy * sy
+		var t := ((x - X[i]) * sx + (y - Y[i]) * sy) / l2
+		t = maxf(0.0, minf(1.0, t))
+		var px := X[i] + sx * t
+		var py := Y[i] + sy * t
+		var dist := sqrt((x - px) * (x - px) + (y - py) * (y - py))
+		if dist < best_dist:
+			var nx := NX[i] + (NX[j] - NX[i]) * t
+			var ny := NY[i] + (NY[j] - NY[i]) * t
+			best_s = (i + t) * step
+			best_d = (x - px) * nx + (y - py) * ny
+			best_dist = dist
+	proj_s = best_s
+	proj_d = best_d
+	proj_dist = best_dist
+
 func sector_name(s: float) -> String:
 	var i := int(floorf(wrap_s(s) / step))
 	var nm: String = sectors[-1][1] if sectors.size() else ""
@@ -601,3 +673,18 @@ func limits(s: float) -> PackedFloat64Array:
 		else:
 			lo = maxf(lo, -wall_d + 0.3)
 	return PackedFloat64Array([lo, hi])
+
+## Zero-alloc limits(): writes lim_lo, lim_hi with the exact same arithmetic as limits().
+func limits_into(s: float) -> void:
+	var p := rel(s)
+	var c := cfg
+	var lo := clamp_d(s, -reach(s, -1.0))
+	var hi := clamp_d(s, reach(s, 1.0))
+	var in_wall := p > c.pit_entry + c.pit_ramp * 0.55 and p < c.pit_exit - c.pit_ramp * 0.55
+	if in_wall:
+		if c.pit_offset > 0.0:
+			hi = minf(hi, wall_d - 0.3)
+		else:
+			lo = maxf(lo, -wall_d + 0.3)
+	lim_lo = lo
+	lim_hi = hi

@@ -5,6 +5,8 @@ extends Node
 
 const SAMPLE_RATE := 22050.0 ## Hz of the synthesised stream; higher costs more CPU
 const TWO_PI := TAU
+const CHUNK := 256
+const INV_LCG := 1.0 / 1073741824.0
 
 var player: AudioStreamPlayer
 var generator: AudioStreamGenerator
@@ -63,8 +65,10 @@ var beep_phase := 0.0
 
 # reused every _process call instead of allocating a fresh PackedVector2Array each time
 var _mix_buffer := PackedVector2Array()
+var _was_audible := false
 
 func _ready() -> void:
+	_mix_buffer.resize(CHUNK)
 	player = AudioStreamPlayer.new()
 	generator = AudioStreamGenerator.new()
 	generator.mix_rate = SAMPLE_RATE
@@ -143,15 +147,28 @@ func _process(_delta: float) -> void:
 		return
 
 	var frames_avail: int = mini(playback.get_frames_available(), int(SAMPLE_RATE * 0.25))
-	if frames_avail <= 0:
+	if frames_avail < CHUNK:
 		return
-
-	var dt := 1.0 / SAMPLE_RATE
-	if _mix_buffer.size() != frames_avail:
-		_mix_buffer.resize(frames_avail)
 
 	var target_master := 0.0 if muted else master_volume
 	current_master = lerpf(current_master, target_master, 0.05)
+
+	var engine_on := active and current_master > 0.001
+	if not engine_on and not shift_active and beep_count == 0:
+		if _was_audible:
+			if _mix_buffer.size() != CHUNK:
+				_mix_buffer.resize(CHUNK)
+			_mix_buffer.fill(Vector2.ZERO)
+			while frames_avail >= CHUNK:
+				playback.push_buffer(_mix_buffer)
+				frames_avail -= CHUNK
+			_was_audible = false
+		return
+	_was_audible = true
+
+	var dt := 1.0 / SAMPLE_RATE
+	if _mix_buffer.size() != CHUNK:
+		_mix_buffer.resize(CHUNK)
 
 	# Frequencies and filter targets
 	var firing_hz: float = maxf(25.0, (rpm / 60.0) * 2.0)
@@ -173,6 +190,7 @@ func _process(_delta: float) -> void:
 
 	var hail_vol: float = minf(0.075, hail * 0.065) if (active and hail > 0.05) else 0.0
 	var hail_on := hail_vol > 0.001
+	var hail_thresh := int(hail * 85.0)
 
 	# Precalculate bandpass coefficients
 	# Exhaust BP center ~ 420 + rev * 800
@@ -183,9 +201,10 @@ func _process(_delta: float) -> void:
 
 	# The loop runs SAMPLE_RATE times a second, so the synth's state lives in locals for the buffer and is
 	# stored back after it (member and untyped-array accesses were most of its cost); the output is the same.
-	var engine_on := active and current_master > 0.001
 	var squeal_on := squeal_vol > 0.001
 	var limiter_on := limiter_vol > 0.001
+	var any_fx := squeal_on or draft_on or limiter_on or snow_on or hail_on
+	var cur_master := current_master
 	var inc0 := firing_hz * dt
 	var inc1 := (firing_hz * 2.0) * dt
 	var inc2 := (firing_hz * 3.0) * dt
@@ -213,105 +232,207 @@ func _process(_delta: float) -> void:
 	var h_freq := hail_freq
 	var h_phase := hail_phase
 
-	for i in frames_avail:
-		var frame_out := 0.0
+	while frames_avail >= CHUNK:
+		if engine_on and not shift_active and beep_count == 0:
+			if not any_fx:
+				for i in CHUNK:
+					var raw_harmonics := (2.0 * ph0 - 1.0) * w0 \
+							+ (2.0 * absf(2.0 * ph1 - 1.0) - 1.0) * w1 \
+							+ (0.7 if ph2 < 0.5 else -0.7) * w2 \
+							+ (0.7 if ph3 < 0.5 else -0.7) * w3
+					ph0 += inc0
+					if ph0 >= 1.0:
+						ph0 -= 1.0
+					ph1 += inc1
+					if ph1 >= 1.0:
+						ph1 -= 1.0
+					ph2 += inc2
+					if ph2 >= 1.0:
+						ph2 -= 1.0
+					ph3 += inc3
+					if ph3 >= 1.0:
+						ph3 -= 1.0
 
-		if engine_on:
-			# 1. Engine harmonics (multiples 1-4 of the firing frequency): sawtooth, triangle, two squares
-			var raw_harmonics := 0.0
-			raw_harmonics += (2.0 * ph0 - 1.0) * w0
-			raw_harmonics += (2.0 * absf(2.0 * ph1 - 1.0) - 1.0) * w1
-			raw_harmonics += (0.7 if ph2 < 0.5 else -0.7) * w2
-			raw_harmonics += (0.7 if ph3 < 0.5 else -0.7) * w3
-			ph0 = fmod(ph0 + inc0, 1.0)
-			ph1 = fmod(ph1 + inc1, 1.0)
-			ph2 = fmod(ph2 + inc2, 1.0)
-			ph3 = fmod(ph3 + inc3, 1.0)
+					lp += alpha_lp * (raw_harmonics - lp)
 
-			# Lowpass filter for engine
-			lp += alpha_lp * (raw_harmonics - lp)
-			frame_out += lp * engine_vol
+					noise = (noise * 1103515245 + 12345) & 0x7FFFFFFF
+					var white_noise: float = float(noise) * INV_LCG - 1.0
 
-			# Fast LCG PRNG for noise
-			noise = (noise * 1103515245 + 12345) & 0x7FFFFFFF
-			var white_noise: float = (float(noise) / 1073741824.0) - 1.0
-
-			# Exhaust rasp bandpass
-			ex1 += ex_c * (white_noise - ex1)
-			ex2 += ex_c * (ex1 - ex2)
-			var exhaust_band: float = (ex1 - ex2) * 2.5
-			frame_out += exhaust_band * exhaust_vol
-
-			# Tyre squeal bandpass
-			if squeal_on:
-				sq1 += sq_c * (white_noise - sq1)
-				sq2 += sq_c * (sq1 - sq2)
-				var squeal_band: float = (sq1 - sq2) * 5.0
-				frame_out += squeal_band * squeal_vol
-
-			# Slipstream drafting whoosh
-			if draft_on:
-				draft_lp += draft_c * (white_noise - draft_lp)
-				frame_out += draft_lp * draft_vol
-
-			# Limiter stutter (highpass)
-			if limiter_on:
-				hp = 0.88 * (hp + white_noise - hp_in)
-				hp_in = white_noise
-				frame_out += hp * limiter_vol
-
-			# Snow crunch (crunching tire slip)
-			if snow_on:
-				sn1 += sn_c * (white_noise - sn1)
-				sn2 += sn_c * (sn1 - sn2)
-				var crunch := (sn1 - sn2) * 4.2
-				if white_noise > 0.78:
-					crunch += (white_noise - 0.78) * 3.5
-				frame_out += crunch * snow_vol
-
-			# Hail metallic pinging / clatter
-			if hail_on:
-				if (noise & 0x7FFF) < int(hail * 85.0):
-					h_env = 1.0
-					h_freq = 2600.0 + float(noise & 0x7FF) * 1.2
-				if h_env > 0.002:
-					h_env *= 0.995
-					h_phase = fmod(h_phase + h_freq * dt, 1.0)
-					var ping := (sin(h_phase * TWO_PI) * 0.65 + sin(h_phase * TWO_PI * 1.58) * 0.35) * h_env
-					frame_out += ping * hail_vol
-
-		# 2. Shift clack / thump transient
-		if shift_active:
-			shift_time += dt
-			var progress := shift_time / shift_duration
-			if progress >= 1.0:
-				shift_active = false
+					ex1 += ex_c * (white_noise - ex1)
+					ex2 += ex_c * (ex1 - ex2)
+					var frame_out := lp * engine_vol + (ex1 - ex2) * 2.5 * exhaust_vol
+					var final_sample := clampf(frame_out * cur_master, -0.95, 0.95)
+					_mix_buffer[i] = Vector2(final_sample, final_sample)
 			else:
-				var env := sin(progress * PI)
-				var f1 := lerpf(150.0 if shift_is_up else 105.0, 48.0, progress)
-				var f2 := lerpf(1250.0 if shift_is_up else 760.0, 240.0, progress)
-				var s1 := sin(shift_time * f1 * TWO_PI) * 0.12 * env
-				var s2 := (1.0 if fmod(shift_time * f2, 1.0) < 0.5 else -1.0) * 0.04 * env
-				var s3 := 0.0
-				if shift_is_up and shift_load > 0.35:
-					var f3 := lerpf(680.0, 90.0, progress)
-					s3 = (2.0 * fmod(shift_time * f3, 1.0) - 1.0) * 0.04 * env
-				frame_out += s1 + s2 + s3
+				for i in CHUNK:
+					var raw_harmonics := (2.0 * ph0 - 1.0) * w0 \
+							+ (2.0 * absf(2.0 * ph1 - 1.0) - 1.0) * w1 \
+							+ (0.7 if ph2 < 0.5 else -0.7) * w2 \
+							+ (0.7 if ph3 < 0.5 else -0.7) * w3
+					ph0 += inc0
+					if ph0 >= 1.0:
+						ph0 -= 1.0
+					ph1 += inc1
+					if ph1 >= 1.0:
+						ph1 -= 1.0
+					ph2 += inc2
+					if ph2 >= 1.0:
+						ph2 -= 1.0
+					ph3 += inc3
+					if ph3 >= 1.0:
+						ph3 -= 1.0
 
-		# 3. Pit radio beeps
-		if beep_count > 0:
-			beep_timer += dt
-			var cycle_t := fmod(beep_timer, 0.2)
-			var current_beep_idx := int(beep_timer / 0.2)
-			if current_beep_idx >= beep_count:
-				beep_count = 0
-			elif cycle_t < 0.12:
-				beep_phase = fmod(beep_phase + beep_freq * dt, 1.0)
-				var beep_wave := 0.14 if beep_phase < 0.5 else -0.14
-				frame_out += beep_wave
+					lp += alpha_lp * (raw_harmonics - lp)
+					var frame_out := lp * engine_vol
 
-		var final_sample := clampf(frame_out * current_master, -0.95, 0.95)
-		_mix_buffer[i] = Vector2(final_sample, final_sample)
+					noise = (noise * 1103515245 + 12345) & 0x7FFFFFFF
+					var white_noise: float = float(noise) * INV_LCG - 1.0
+
+					ex1 += ex_c * (white_noise - ex1)
+					ex2 += ex_c * (ex1 - ex2)
+					frame_out += (ex1 - ex2) * 2.5 * exhaust_vol
+
+					if squeal_on:
+						sq1 += sq_c * (white_noise - sq1)
+						sq2 += sq_c * (sq1 - sq2)
+						frame_out += (sq1 - sq2) * 5.0 * squeal_vol
+
+					if draft_on:
+						draft_lp += draft_c * (white_noise - draft_lp)
+						frame_out += draft_lp * draft_vol
+
+					if limiter_on:
+						hp = 0.88 * (hp + white_noise - hp_in)
+						hp_in = white_noise
+						frame_out += hp * limiter_vol
+
+					if snow_on:
+						sn1 += sn_c * (white_noise - sn1)
+						sn2 += sn_c * (sn1 - sn2)
+						var crunch := (sn1 - sn2) * 4.2
+						if white_noise > 0.78:
+							crunch += (white_noise - 0.78) * 3.5
+						frame_out += crunch * snow_vol
+
+					if hail_on:
+						if (noise & 0x7FFF) < hail_thresh:
+							h_env = 1.0
+							h_freq = 2600.0 + float(noise & 0x7FF) * 1.2
+						if h_env > 0.002:
+							h_env *= 0.995
+							h_phase += h_freq * dt
+							if h_phase >= 1.0:
+								h_phase -= 1.0
+							var ping := (sin(h_phase * TWO_PI) * 0.65 + sin(h_phase * TWO_PI * 1.58) * 0.35) * h_env
+							frame_out += ping * hail_vol
+
+					var final_sample := clampf(frame_out * cur_master, -0.95, 0.95)
+					_mix_buffer[i] = Vector2(final_sample, final_sample)
+		else:
+			for i in CHUNK:
+				var frame_out := 0.0
+
+				if engine_on:
+					var raw_harmonics := (2.0 * ph0 - 1.0) * w0 \
+							+ (2.0 * absf(2.0 * ph1 - 1.0) - 1.0) * w1 \
+							+ (0.7 if ph2 < 0.5 else -0.7) * w2 \
+							+ (0.7 if ph3 < 0.5 else -0.7) * w3
+					ph0 += inc0
+					if ph0 >= 1.0:
+						ph0 -= 1.0
+					ph1 += inc1
+					if ph1 >= 1.0:
+						ph1 -= 1.0
+					ph2 += inc2
+					if ph2 >= 1.0:
+						ph2 -= 1.0
+					ph3 += inc3
+					if ph3 >= 1.0:
+						ph3 -= 1.0
+
+					lp += alpha_lp * (raw_harmonics - lp)
+					frame_out += lp * engine_vol
+
+					noise = (noise * 1103515245 + 12345) & 0x7FFFFFFF
+					var white_noise: float = float(noise) * INV_LCG - 1.0
+
+					ex1 += ex_c * (white_noise - ex1)
+					ex2 += ex_c * (ex1 - ex2)
+					frame_out += (ex1 - ex2) * 2.5 * exhaust_vol
+
+					if squeal_on:
+						sq1 += sq_c * (white_noise - sq1)
+						sq2 += sq_c * (sq1 - sq2)
+						frame_out += (sq1 - sq2) * 5.0 * squeal_vol
+
+					if draft_on:
+						draft_lp += draft_c * (white_noise - draft_lp)
+						frame_out += draft_lp * draft_vol
+
+					if limiter_on:
+						hp = 0.88 * (hp + white_noise - hp_in)
+						hp_in = white_noise
+						frame_out += hp * limiter_vol
+
+					if snow_on:
+						sn1 += sn_c * (white_noise - sn1)
+						sn2 += sn_c * (sn1 - sn2)
+						var crunch := (sn1 - sn2) * 4.2
+						if white_noise > 0.78:
+							crunch += (white_noise - 0.78) * 3.5
+						frame_out += crunch * snow_vol
+
+					if hail_on:
+						if (noise & 0x7FFF) < hail_thresh:
+							h_env = 1.0
+							h_freq = 2600.0 + float(noise & 0x7FF) * 1.2
+						if h_env > 0.002:
+							h_env *= 0.995
+							h_phase += h_freq * dt
+							if h_phase >= 1.0:
+								h_phase -= 1.0
+							var ping := (sin(h_phase * TWO_PI) * 0.65 + sin(h_phase * TWO_PI * 1.58) * 0.35) * h_env
+							frame_out += ping * hail_vol
+
+				# 2. Shift clack / thump transient
+				if shift_active:
+					shift_time += dt
+					var progress := shift_time / shift_duration
+					if progress >= 1.0:
+						shift_active = false
+					else:
+						var env := sin(progress * PI)
+						var f1 := lerpf(150.0 if shift_is_up else 105.0, 48.0, progress)
+						var f2 := lerpf(1250.0 if shift_is_up else 760.0, 240.0, progress)
+						var s1 := sin(shift_time * f1 * TWO_PI) * 0.12 * env
+						var tf2 := shift_time * f2
+						var s2 := (1.0 if (tf2 - floorf(tf2)) < 0.5 else -1.0) * 0.04 * env
+						var s3 := 0.0
+						if shift_is_up and shift_load > 0.35:
+							var f3 := lerpf(680.0, 90.0, progress)
+							var tf3 := shift_time * f3
+							s3 = (2.0 * (tf3 - floorf(tf3)) - 1.0) * 0.04 * env
+						frame_out += s1 + s2 + s3
+
+				# 3. Pit radio beeps
+				if beep_count > 0:
+					beep_timer += dt
+					var cycle_t := fmod(beep_timer, 0.2)
+					var current_beep_idx := int(beep_timer / 0.2)
+					if current_beep_idx >= beep_count:
+						beep_count = 0
+					elif cycle_t < 0.12:
+						beep_phase += beep_freq * dt
+						if beep_phase >= 1.0:
+							beep_phase -= 1.0
+						var beep_wave := 0.14 if beep_phase < 0.5 else -0.14
+						frame_out += beep_wave
+
+				var final_sample := clampf(frame_out * cur_master, -0.95, 0.95)
+				_mix_buffer[i] = Vector2(final_sample, final_sample)
+
+		playback.push_buffer(_mix_buffer)
+		frames_avail -= CHUNK
 
 	osc_phase[0] = ph0
 	osc_phase[1] = ph1
@@ -331,4 +452,3 @@ func _process(_delta: float) -> void:
 	hp_limiter_in = hp_in
 	lp_draft = draft_lp
 	noise_seed = noise
-	playback.push_buffer(_mix_buffer)

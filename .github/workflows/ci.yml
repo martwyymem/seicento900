@@ -23,10 +23,24 @@ jobs:
       GODOT_ZIP: Godot_v4.7.2-stable_linux.x86_64.zip
       GODOT_BIN: Godot_v4.7.2-stable_linux.x86_64
       GODOT_SHA512: 9aa00f7a605200940bce3027a567b782f49bd8e940dd06ae9e987bd65aee1b1467edd56ed84fcdcbdd44354bf613bdbb4e5d2913e925850368e150c59ed54c65
+      LEAK_PATTERN: 'ObjectDB instances leaked|resources still in use at exit|RID allocations of type'
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Repo hygiene guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          TRACKED_LIST="${RUNNER_TEMP}/tracked_files.txt"
+          BAD_LIST="${RUNNER_TEMP}/forbidden_files.txt"
+          git -c core.quotepath=false ls-files > "${TRACKED_LIST}"
+          if grep -iE '(^|/)wrc|(^|/)\.DS_Store$|^tools/music/drafts/|\.logicx(/|$)' "${TRACKED_LIST}" > "${BAD_LIST}"; then
+            echo "Forbidden tracked files detected in repository:" >&2
+            cat "${BAD_LIST}" >&2
+            exit 1
+          fi
 
       - name: Cache Godot binary
         id: godot-cache
@@ -75,10 +89,36 @@ jobs:
             echo "Script or parse errors detected during headless boot." >&2
             exit 1
           fi
+          if grep -nE "${LEAK_PATTERN}" "${BOOT_LOG}"; then
+            echo "Godot exit-time leaks detected during headless boot." >&2
+            exit 1
+          fi
 
       - name: Run tracked-only CI smoke suite
         shell: bash
         run: |
           set -euo pipefail
           GATE_HOME="${RUNNER_TEMP}/godot_home"
-          HOME="${GATE_HOME}" timeout -k 10 600 godot --headless --path godot -s tests/run_ci_smoke.gd
+          SMOKE_LOG="${RUNNER_TEMP}/ci_smoke.log"
+          HOME="${GATE_HOME}" timeout -k 10 600 godot --headless --path godot -s tests/run_ci_smoke.gd 2>&1 | tee "${SMOKE_LOG}"
+          if grep -nE "${LEAK_PATTERN}" "${SMOKE_LOG}"; then
+            echo "Godot exit-time leaks detected during CI smoke suite." >&2
+            exit 1
+          fi
+
+      - name: Tracked-only race parity check
+        shell: bash
+        run: |
+          set -euo pipefail
+          GATE_HOME="${RUNNER_TEMP}/godot_home"
+          mkdir -p "${GATE_HOME}"
+          PARITY_LOG="${RUNNER_TEMP}/parity.log"
+          HOME="${GATE_HOME}" timeout -k 10 600 godot --headless --path godot -s tests/_run_race_test.gd 2>&1 | tee "${PARITY_LOG}"
+          if ! grep -q 'completed=true errors=0' "${PARITY_LOG}"; then
+            echo "Race parity check did not report 'completed=true errors=0'." >&2
+            exit 1
+          fi
+          if grep -nE "${LEAK_PATTERN}" "${PARITY_LOG}"; then
+            echo "Godot exit-time leaks detected during race parity check." >&2
+            exit 1
+          fi

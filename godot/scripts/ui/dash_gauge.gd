@@ -32,9 +32,13 @@ var audit_fn: Callable = Callable()
 
 var _mesh_size := Vector2.ZERO
 var _mesh_nitro := false
+var _mesh_skin := ""
 var _points := PackedVector2Array() ## SEGMENTS * 4 verts (tested by test_ui_layout.gd)
 var _colors := PackedColorArray()
 var _indices := PackedInt32Array() ## SEGMENTS * 6 indices
+var _bg_points := PackedVector2Array() ## baked static dial discs, rims and 29 radial ticks
+var _bg_colors := PackedColorArray()
+var _bg_indices := PackedInt32Array()
 var _glow_points := PackedVector2Array() ## wider outer halo mesh behind the lit RPM arc
 var _glow_colors := PackedColorArray()
 var _glow_indices := PackedInt32Array()
@@ -90,6 +94,7 @@ func set_tilt(skew: Vector2) -> void:
 ## Called by CmrStyle.restyle() and the parent HUD on a retro-skin switch.
 func _skin_changed() -> void:
 	_mesh_size = Vector2.ZERO
+	_mesh_skin = ""
 	_state_key = []
 	queue_redraw()
 
@@ -101,6 +106,7 @@ func _scale(W: float, H: float) -> float:
 func _build_mesh(W: float, H: float) -> void:
 	_mesh_size = size
 	_mesh_nitro = reserve_nitro
+	_mesh_skin = CmrStyle.skin
 	var s := _scale(W, H)
 	_dial_r_out = 114.0 * s
 	_dial_r_in = 91.0 * s
@@ -113,6 +119,7 @@ func _build_mesh(W: float, H: float) -> void:
 	_glow_points = PackedVector2Array()
 	_glow_colors = PackedColorArray()
 	_glow_indices = PackedInt32Array()
+	_build_bg_mesh(s)
 
 	var n := SEGMENTS
 	var gap := 0.14 / float(n)
@@ -180,6 +187,88 @@ func _build_mesh(W: float, H: float) -> void:
 			_n2o_colors.append(Color.WHITE)
 		_n2o_indices.append_array(PackedInt32Array([nk, nk + 1, nk + 2, nk, nk + 2, nk + 3]))
 
+## Bakes the static dial discs, outer/inner rim arcs and 29 radial tick marks into one triangle array
+## rebuilt only when (size, skin) changes.
+func _build_bg_mesh(s: float) -> void:
+	_bg_points = PackedVector2Array()
+	_bg_colors = PackedColorArray()
+	_bg_indices = PackedInt32Array()
+	var c := _dial_center
+	var cyan := HudLayout.neon_primary()
+	var hot := HudLayout.neon_hot()
+	_bg_add_disc(c, _dial_r_out + 3.0 * s, 56, HudLayout.glass_plate(0.84))
+	_bg_add_disc(c, _dial_r_in - 3.0 * s, 48, Color(CmrStyle.PLATE.darkened(0.65), 0.55))
+	_bg_add_arc(c, _dial_r_out + 3.0 * s, ARC_START - 0.12, ARC_START + ARC_SPAN + 0.12, 48, Color(cyan, 0.55), maxf(1.5, 2.2 * s))
+	_bg_add_arc(c, _dial_r_in - 4.0 * s, ARC_START, ARC_START + ARC_SPAN, 42, Color(1.0, 1.0, 1.0, 0.14), maxf(1.0, 1.5 * s))
+	var ticks := 28
+	for i in ticks + 1:
+		var u := float(i) / float(ticks)
+		var a := ARC_START + ARC_SPAN * u
+		var dir := Vector2(cos(a), sin(a))
+		var nrm := Vector2(-dir.y, dir.x)
+		var major := (i % 4 == 0)
+		var t_in := _dial_r_in - ((12.0 if major else 7.5) * s)
+		var t_out := _dial_r_in - 2.0 * s
+		var half_w := (2.2 if major else 1.2) * s * 0.5
+		var tcol := Color(hot if u >= 0.80 else Color.WHITE, 0.85 if major else 0.35)
+		var p0 := c + dir * t_in
+		var p1 := c + dir * t_out
+		var k := _bg_points.size()
+		_bg_points.append(p0 - nrm * half_w)
+		_bg_points.append(p1 - nrm * half_w)
+		_bg_points.append(p1 + nrm * half_w)
+		_bg_points.append(p0 + nrm * half_w)
+		for _j in 4:
+			_bg_colors.append(tcol)
+		_bg_indices.append_array(PackedInt32Array([k, k + 1, k + 2, k, k + 2, k + 3]))
+
+func _bg_add_disc(center: Vector2, r: float, segs: int, col: Color) -> void:
+	if r <= 0.5 or segs < 3:
+		return
+	var base := _bg_points.size()
+	_bg_points.append(center)
+	_bg_colors.append(col)
+	for i in segs:
+		var a := TAU * float(i) / float(segs)
+		_bg_points.append(center + Vector2(cos(a), sin(a)) * r)
+		_bg_colors.append(col)
+	var ibase := _bg_indices.size()
+	_bg_indices.resize(ibase + segs * 3)
+	for i in segs:
+		var o := ibase + i * 3
+		_bg_indices[o] = base
+		_bg_indices[o + 1] = base + 1 + i
+		_bg_indices[o + 2] = base + 1 + ((i + 1) % segs)
+
+func _bg_add_arc(center: Vector2, r: float, a0: float, a1: float, segs: int, col: Color, width: float) -> void:
+	if segs < 1 or width <= 0.0:
+		return
+	var ri := maxf(0.0, r - width * 0.5)
+	var ro := r + width * 0.5
+	var base := _bg_points.size()
+	var n := segs + 1
+	_bg_points.resize(base + n * 2)
+	_bg_colors.resize(base + n * 2)
+	for i in n:
+		var a := lerpf(a0, a1, float(i) / float(segs))
+		var d := Vector2(cos(a), sin(a))
+		var v := base + i * 2
+		_bg_points[v] = center + d * ri
+		_bg_points[v + 1] = center + d * ro
+		_bg_colors[v] = col
+		_bg_colors[v + 1] = col
+	var ibase := _bg_indices.size()
+	_bg_indices.resize(ibase + segs * 6)
+	for i in segs:
+		var v := base + i * 2
+		var o := ibase + i * 6
+		_bg_indices[o] = v
+		_bg_indices[o + 1] = v + 2
+		_bg_indices[o + 2] = v + 3
+		_bg_indices[o + 3] = v
+		_bg_indices[o + 4] = v + 3
+		_bg_indices[o + 5] = v + 1
+
 func _rpm_color(t: float, cyan: Color, hot: Color, red_col: Color) -> Color:
 	if t >= 0.84:
 		return red_col
@@ -197,7 +286,7 @@ func _draw() -> void:
 		var mid := Vector2(W * 0.5, H * 0.5)
 		var xf := Transform2D(Vector2(1.0, tilt_skew.y), Vector2(tilt_skew.x, 1.0), Vector2.ZERO)
 		draw_set_transform_matrix(Transform2D(0.0, mid) * xf * Transform2D(0.0, -mid))
-	if _mesh_size != size or _mesh_nitro != reserve_nitro:
+	if _mesh_size != size or _mesh_nitro != reserve_nitro or _mesh_skin != CmrStyle.skin:
 		_build_mesh(W, H)
 
 	var s := _scale(W, H)
@@ -213,28 +302,12 @@ func _draw() -> void:
 	var heavy := HudLayout.italic_font(900, -0.14)
 	var digits := HudLayout.italic_digits(-0.14)
 
-	# 1. Outer ambient neon glow & dark translucent glass dial disc (high contrast day & night)
+	# 1. Outer ambient neon glow & baked static dial (dark glass discs, bezel rings, 29 radial ticks)
 	var aura_col := red_col if redline else (hot if rev_frac >= 0.72 else cyan)
 	draw_circle(c, _dial_r_out + 12.0 * s, Color(aura_col, 0.11))
 	draw_circle(c, _dial_r_out + 5.0 * s, Color(aura_col, 0.18))
-	draw_circle(c, _dial_r_out + 3.0 * s, HudLayout.glass_plate(0.84))
-	draw_circle(c, _dial_r_in - 3.0 * s, Color(CmrStyle.PLATE.darkened(0.65), 0.55))
-
-	# Outer sleek bezel ring + subtle inner track ring
-	draw_arc(c, _dial_r_out + 3.0 * s, ARC_START - 0.12, ARC_START + ARC_SPAN + 0.12, 48, Color(cyan, 0.55), maxf(1.5, 2.2 * s), true)
-	draw_arc(c, _dial_r_in - 4.0 * s, ARC_START, ARC_START + ARC_SPAN, 42, Color(1.0, 1.0, 1.0, 0.14), maxf(1.0, 1.5 * s), true)
-
-	# 2. Radial tick marks around the inner edge of the dial (redline zone glowing hot)
-	var ticks := 28
-	for i in ticks + 1:
-		var u := float(i) / float(ticks)
-		var a := ARC_START + ARC_SPAN * u
-		var dir := Vector2(cos(a), sin(a))
-		var major := (i % 4 == 0)
-		var t_in := _dial_r_in - ((12.0 if major else 7.5) * s)
-		var t_out := _dial_r_in - 2.0 * s
-		var tcol := Color(hot if u >= 0.80 else Color.WHITE, 0.85 if major else 0.35)
-		draw_line(c + dir * t_in, c + dir * t_out, tcol, (2.2 if major else 1.2) * s, true)
+	if not _bg_indices.is_empty():
+		RenderingServer.canvas_item_add_triangle_array(get_canvas_item(), _bg_indices, _bg_points, _bg_colors)
 
 	# 3. Thick glowing segmented RPM arc + rich neon bloom behind lit segments
 	var n := SEGMENTS

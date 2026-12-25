@@ -10,9 +10,12 @@ uniform vec3 ambient_color : source_color = vec3(0.52, 0.56, 0.62);
 uniform vec3 sun_color : source_color = vec3(1.0, 0.95, 0.88);
 uniform vec3 sun_direction = vec3(0.42, 0.78, 0.46);
 uniform sampler2D scene_depth : hint_depth_texture, repeat_disable, filter_nearest;
+uniform sampler2D puff_noise : filter_linear, repeat_enable;
+uniform bool use_puff_noise = false;
 
-varying float v_angle;
+varying vec2 v_rot;
 varying vec2 v_seed;
+varying vec3 v_view_sun;
 
 // Procedural hash and value noise for organic puff erosion
 float hash2(vec2 p) {
@@ -53,10 +56,11 @@ void vertex() {
 	}
 	// Billboard to camera with particle rotation preserved
 	float angle = atan(MODEL_MATRIX[0].y, MODEL_MATRIX[0].x);
-	v_angle = angle;
-	v_seed = vec2(MODEL_MATRIX[3].x * 7.13 + MODEL_MATRIX[3].z * 11.17, MODEL_MATRIX[3].y * 5.31 + angle * 2.45);
 	float ca = cos(angle);
 	float sa = sin(angle);
+	v_rot = vec2(ca, sa);
+	v_seed = vec2(MODEL_MATRIX[3].x * 7.13 + MODEL_MATRIX[3].z * 11.17, MODEL_MATRIX[3].y * 5.31 + angle * 2.45);
+	v_view_sun = normalize((VIEW_MATRIX * vec4(sun_direction, 0.0)).xyz);
 	vec3 right = (INV_VIEW_MATRIX[0].xyz * ca - INV_VIEW_MATRIX[1].xyz * sa) * particle_scale.x;
 	vec3 up = (INV_VIEW_MATRIX[0].xyz * sa + INV_VIEW_MATRIX[1].xyz * ca) * particle_scale.y;
 	mat4 billboard_model = mat4(
@@ -71,24 +75,28 @@ void vertex() {
 void fragment() {
 	vec2 centered = UV * 2.0 - 1.0;
 	float r2 = dot(centered, centered);
-	float radius = sqrt(r2);
+	if (r2 > 1.2) {
+		discard;
+	}
 
 	float shape = 0.0;
 	if (leaf_shape) {
 		float leaf_radius = length(vec2(centered.x * 1.35, centered.y * 0.68)) + abs(centered.x) * 0.1;
 		shape = 1.0 - smoothstep(0.65, 1.0, leaf_radius);
 	} else {
+		float radius = sqrt(r2);
 		// Rotate sample coordinates in particle's local rotation frame
-		float ca = cos(v_angle);
-		float sa = sin(v_angle);
-		vec2 rot_uv = vec2(centered.x * ca - centered.y * sa, centered.x * sa + centered.y * ca);
-		// Noise sample unique per particle
-		float n = fbm2(rot_uv * 2.8 + v_seed);
+		vec2 rot_uv = vec2(centered.x * v_rot.x - centered.y * v_rot.y, centered.x * v_rot.y + centered.y * v_rot.x);
+		// Noise sample unique per particle (cached tileable FBM texture with procedural fallback)
+		float n = use_puff_noise ? texture(puff_noise, rot_uv * 0.35 + v_seed * 0.125).r : fbm2(rot_uv * 2.8 + v_seed);
 		// Erode edge with noise: solid center, turbulent billowing wisps at perimeter
 		float distorted_r = radius + (n - 0.5) * 0.45 * smoothstep(0.12, 0.72, radius);
 		shape = smoothstep(0.88, 0.22, distorted_r);
 		// Subtle density modulation across puff interior
 		shape *= clamp(0.7 + 0.6 * n, 0.0, 1.0);
+	}
+	if (shape <= 0.001) {
+		discard;
 	}
 
 	float scene_z = texture(scene_depth, SCREEN_UV).r;
@@ -102,15 +110,10 @@ void fragment() {
 	// Directional + ambient lighting calculation so smoke is grounded and tinted by sun/ambient
 	vec3 lit_color = COLOR.rgb;
 	if (!emissive) {
-		// Pseudo-spherical normal across billboard for volumetric 3D light response
-		vec3 puff_normal = vec3(centered.x, -centered.y, sqrt(max(0.0, 1.0 - min(r2, 0.98))));
-		vec3 world_normal = normalize(
-			INV_VIEW_MATRIX[0].xyz * puff_normal.x +
-			INV_VIEW_MATRIX[1].xyz * puff_normal.y +
-			INV_VIEW_MATRIX[2].xyz * puff_normal.z
-		);
-		vec3 s_dir = normalize(sun_direction);
-		float wrap_diffuse = pow(max(0.0, dot(world_normal, s_dir) * 0.5 + 0.5), 1.5);
+		// Pseudo-spherical normal across billboard in view space for volumetric 3D light response
+		vec3 puff_normal = normalize(vec3(centered.x, -centered.y, sqrt(max(0.0, 1.0 - min(r2, 0.98)))));
+		float wd = max(0.0, dot(puff_normal, v_view_sun) * 0.5 + 0.5);
+		float wrap_diffuse = wd * sqrt(wd);
 		vec3 lighting = mix(ambient_color, sun_color, wrap_diffuse * 0.7);
 		lit_color = COLOR.rgb * lighting;
 	}
@@ -118,6 +121,6 @@ void fragment() {
 	ALBEDO = lit_color;
 	ALPHA = COLOR.a * shape * intersection_fade * near_fade;
 	if (emissive) {
-		EMISSION = COLOR.rgb * COLOR.a * shape;
+		EMISSION = COLOR.rgb * COLOR.a * shape * 3.2;
 	}
 }

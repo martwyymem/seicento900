@@ -29,7 +29,10 @@ void fragment() {
 		float u = lp.x / 0.2559 * 0.5;
 		u = front ? 0.5 - u : 0.5 + u; // each end is read from outside
 		float v = 1.0 - (lp.y - y0) / 0.1047;
-		vec2 uv = vec2(clamp(u, 0.0, 1.0), (floor(plate_id + 0.5) + clamp(v, 0.0, 1.0)) / rows);
+		float row = floor(plate_id + 0.5);
+		float half_texel = 0.5 / float(max(textureSize(atlas, 0).y, 1));
+		float v_atlas = clamp((row + clamp(v, 0.0, 1.0)) / rows, row / rows + half_texel, (row + 1.0) / rows - half_texel);
+		vec2 uv = vec2(clamp(u, 0.0, 1.0), v_atlas);
 		col = texture(atlas, uv).rgb;
 		rough = 0.34;
 	}
